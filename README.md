@@ -4,7 +4,7 @@
 ![AWS](https://img.shields.io/badge/Cloud-AWS-orange)
 ![IaC](https://img.shields.io/badge/IaC-Terraform-purple)
 
-A resilient, event-driven payment & order processing workflow on AWS implementing the **Transactional Outbox Pattern**, **Idempotency**, and **Dead-Letter Queues (DLQ)** — built to demonstrate production-grade distributed systems design and **AWS Solutions Architect – Associate (SAA-C03)** best practices.
+A resilient, event-driven payment & order processing workflow on AWS implementing the **Transactional Outbox Pattern**, **End-to-End Idempotency**, and **Dead-Letter Queues (DLQ)** — built with **.NET (Clean Architecture / DDD)**, **Go (Outbox Relay & Payment Worker)**, **PostgreSQL**, and **Terraform** to demonstrate production-grade distributed systems design and **AWS Solutions Architect – Associate (SAA-C03)** best practices.
 
 ---
 
@@ -24,14 +24,14 @@ This project solves both problems by:
 
 ```mermaid
 flowchart LR
-    Client["Client / Caller"] --> APIGW["API Gateway"]
-    APIGW --> OrderSvc["Order & Payment Service (ECS / Lambda)"]
-    OrderSvc --> DB["DynamoDB / RDS (Orders + Outbox)"]
-    DB --> Relay["Outbox Relay"]
-    Relay --> SNS["SNS Topic / Event Bus"]
-    SNS --> SQS["SQS Payment Queue"]
-    SQS --> Worker["Payment Processor Worker"]
-    SQS -. "Max Retries Exceeded" .-> DLQ["SQS Dead-Letter Queue (DLQ)"]
+    Client["Client / Caller"] --> APIGW["API Gateway (HTTP API)"]
+    APIGW --> OrderSvc[".NET Order API (Clean Arch / DDD)"]
+    OrderSvc --> DB["PostgreSQL / RDS (Orders + Outbox + Idempotency)"]
+    DB --> Relay["Go Outbox Relay"]
+    Relay --> SNS["SNS Topic (order-events)"]
+    SNS --> SQS["SQS (payment-processing-queue)"]
+    SQS --> Worker["Go Payment Worker"]
+    SQS -. "maxReceiveCount = 3" .-> DLQ["SQS Dead-Letter Queue (DLQ)"]
 ```
 
 ---
@@ -42,7 +42,7 @@ flowchart LR
 - **Compute & APIs:** API Gateway, AWS Lambda / ECS.
 - **Storage & Consistency:** DynamoDB / RDS with Outbox & Idempotency tables.
 - **Security:** IAM Roles & Policies with least privilege.
-- **Architecture Governance:** ADRs in `/docs/adr/` (e.g., SQS vs. Kafka trade-offs, retry/failure handling, and AWS FinOps cost estimation).
+- **Architecture Governance:** ADRs in [`docs/adr/`](docs/adr/README.md) ([ADR-0001](docs/adr/0001-transactional-outbox-postgresql-go-relay.md), [ADR-0002](docs/adr/0002-sqs-sns-vs-kafka-msk.md), [ADR-0003](docs/adr/0003-idempotency-and-dlq-poison-pill-strategy.md), [ADR-0004](docs/adr/0004-aws-finops-cost-estimation.md)).
 
 ---
 
@@ -52,9 +52,13 @@ flowchart LR
 ├── docs/
 │   └── adr/               # Architecture Decision Records & FinOps notes
 ├── infra/
-│   └── terraform/         # AWS infrastructure modules
-├── src/                   # Application services & workers
-└── docker-compose.yml     # Local development environment (LocalStack)
+│   └── terraform/         # AWS infrastructure modules (SNS, SQS/DLQ, IAM, RDS/ECS)
+├── src/
+│   ├── OrderApi/          # .NET API (DDD / Clean Architecture)
+│   ├── OutboxRelay/       # Go Outbox Relay (PostgreSQL -> SNS/SQS)
+│   └── PaymentWorker/     # Go Payment Consumer (SQS + Idempotency + DLQ)
+├── tests/                 # Integration & failure/retry tests
+└── docker-compose.yml     # Local development environment (PostgreSQL + LocalStack)
 ```
 
 ---
@@ -62,7 +66,8 @@ flowchart LR
 ## Roadmap
 
 - [x] Repository & architecture scope definition
-- [ ] ADRs (SQS vs. Kafka, Idempotency & Retry strategy, FinOps estimate)
-- [ ] Terraform modules (API Gateway, SQS/SNS + DLQ, DynamoDB, IAM)
-- [ ] Service & worker implementation with local Docker / LocalStack setup
-- [ ] Automated integration tests for failure & retry scenarios
+- [x] ADRs (Transactional Outbox, SQS/SNS vs. Kafka, Idempotency & DLQ, FinOps estimate)
+- [ ] .NET Order API (Clean Architecture, DDD, PostgreSQL Outbox & Idempotency)
+- [ ] Go Outbox Relay & Payment Worker (SQS/SNS + DLQ poison-pill handling)
+- [ ] Terraform modules (API Gateway, SQS/SNS + DLQ, RDS, ECS/IAM least privilege)
+- [ ] Local Docker Compose + LocalStack & automated integration tests for failure/retry scenarios
