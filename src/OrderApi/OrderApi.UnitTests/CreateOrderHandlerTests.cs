@@ -70,14 +70,17 @@ public sealed class CreateOrderHandlerTests
 
     [Theory]
     [InlineData(0)]
+    [InlineData(0.001)]
     [InlineData(-10.5)]
-    public async Task HandleAsync_ThrowsDomainException_WhenAmountIsNotPositive(decimal invalidAmount)
+    [InlineData(1000000.01)]
+    public async Task HandleAsync_ThrowsInvalidOrderAmountException_WhenAmountIsOutOfRange(decimal invalidAmount)
     {
         var store = new InMemoryOrderStore();
         var handler = new CreateOrderHandler(store);
         var command = new CreateOrderCommand("req-004", Guid.NewGuid(), invalidAmount, "USD");
 
-        await Assert.ThrowsAsync<DomainException>(() => handler.HandleAsync(command));
+        var ex = await Assert.ThrowsAsync<InvalidOrderAmountException>(() => handler.HandleAsync(command));
+        Assert.Equal("invalid_order_amount", ex.ErrorCode);
         Assert.Empty(store.Orders);
     }
 
@@ -85,13 +88,28 @@ public sealed class CreateOrderHandlerTests
     [InlineData("")]
     [InlineData("US")]
     [InlineData("USDD")]
-    public async Task HandleAsync_ThrowsDomainException_WhenCurrencyIsInvalid(string invalidCurrency)
+    [InlineData("123")]
+    [InlineData("US$")]
+    public async Task HandleAsync_ThrowsInvalidCurrencyException_WhenCurrencyIsInvalid(string invalidCurrency)
     {
         var store = new InMemoryOrderStore();
         var handler = new CreateOrderHandler(store);
         var command = new CreateOrderCommand("req-005", Guid.NewGuid(), 10m, invalidCurrency);
 
-        await Assert.ThrowsAsync<DomainException>(() => handler.HandleAsync(command));
+        var ex = await Assert.ThrowsAsync<InvalidCurrencyException>(() => handler.HandleAsync(command));
+        Assert.Equal("invalid_currency", ex.ErrorCode);
+        Assert.Empty(store.Orders);
+    }
+
+    [Fact]
+    public async Task HandleAsync_ThrowsInvalidCustomerException_WhenCustomerIdIsEmpty()
+    {
+        var store = new InMemoryOrderStore();
+        var handler = new CreateOrderHandler(store);
+        var command = new CreateOrderCommand("req-006", Guid.Empty, 10m, "USD");
+
+        var ex = await Assert.ThrowsAsync<InvalidCustomerException>(() => handler.HandleAsync(command));
+        Assert.Equal("invalid_customer", ex.ErrorCode);
         Assert.Empty(store.Orders);
     }
 

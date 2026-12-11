@@ -4,4 +4,5 @@ public sealed record CreateOrderResult(
     int StatusCode,
     string ResponseBody,
     bool IsReplay,
-    bool IsConflict);
+    bool IsConflict,
+    Guid CorrelationId);

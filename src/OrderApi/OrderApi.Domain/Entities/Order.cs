@@ -8,6 +8,8 @@ namespace OrderApi.Domain.Entities;
 /// </summary>
 public sealed class Order
 {
+    public const decimal MaxOrderAmount = 1_000_000.00m;
+
     public Guid Id { get; }
     public Guid CustomerId { get; }
     public decimal Amount { get; }
@@ -38,25 +40,35 @@ public sealed class Order
     {
         if (customerId == Guid.Empty)
         {
-            throw new DomainException("CustomerId must be a non-empty GUID.");
+            throw new InvalidCustomerException();
         }
 
-        if (amount <= 0)
+        var roundedAmount = decimal.Round(amount, 2, MidpointRounding.ToEven);
+        if (roundedAmount <= 0)
         {
-            throw new DomainException("Order amount must be greater than zero.");
+            throw new InvalidOrderAmountException("Order amount must be at least 0.01 after rounding.");
         }
 
-        if (string.IsNullOrWhiteSpace(currency) || currency.Trim().Length != 3)
+        if (roundedAmount > MaxOrderAmount)
         {
-            throw new DomainException("Currency must be a valid 3-letter ISO code (e.g., USD, CAD).");
+            throw new InvalidOrderAmountException($"Order amount must not exceed {MaxOrderAmount:F2}.");
+        }
+
+        if (string.IsNullOrWhiteSpace(currency))
+        {
+            throw new InvalidCurrencyException();
         }
 
         var normalizedCurrency = currency.Trim().ToUpperInvariant();
+        if (normalizedCurrency.Length != 3 || !normalizedCurrency.All(char.IsAsciiLetterUpper))
+        {
+            throw new InvalidCurrencyException();
+        }
 
         return new Order(
             id: Guid.NewGuid(),
             customerId: customerId,
-            amount: decimal.Round(amount, 2, MidpointRounding.ToEven),
+            amount: roundedAmount,
             currency: normalizedCurrency,
             status: OrderStatus.Pending,
             createdAt: utcNow,

@@ -1,6 +1,8 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using OrderApi.Application.Abstractions;
 using OrderApi.Domain.Entities;
 using OrderApi.Domain.Exceptions;
@@ -16,11 +18,16 @@ public sealed class CreateOrderHandler
     private static readonly TimeSpan IdempotencyTtl = TimeSpan.FromHours(24);
     private readonly IOrderStore _store;
     private readonly TimeProvider _timeProvider;
+    private readonly ILogger<CreateOrderHandler> _logger;
 
-    public CreateOrderHandler(IOrderStore store, TimeProvider? timeProvider = null)
+    public CreateOrderHandler(
+        IOrderStore store,
+        TimeProvider? timeProvider = null,
+        ILogger<CreateOrderHandler>? logger = null)
     {
         _store = store;
         _timeProvider = timeProvider ?? TimeProvider.System;
+        _logger = logger ?? NullLogger<CreateOrderHandler>.Instance;
     }
 
     public async Task<CreateOrderResult> HandleAsync(
@@ -29,13 +36,13 @@ public sealed class CreateOrderHandler
     {
         if (string.IsNullOrWhiteSpace(command.IdempotencyKey))
         {
-            throw new DomainException("Idempotency-Key header is required.");
+            throw new InvalidIdempotencyKeyException("Idempotency-Key header is required.");
         }
 
         var trimmedKey = command.IdempotencyKey.Trim();
-        if (trimmedKey.Length > 128)
+        if (trimmedKey.Length > 128 || trimmedKey.Any(char.IsControl))
         {
-            throw new DomainException("Idempotency-Key must not exceed 128 characters.");
+            throw new InvalidIdempotencyKeyException("Idempotency-Key must be 1-128 printable characters.");
         }
 
         var now = _timeProvider.GetUtcNow();
@@ -68,13 +75,29 @@ public sealed class CreateOrderHandler
             idempotencyRecord,
             cancellationToken);
 
-        return storeResult.Outcome switch
+        switch (storeResult.Outcome)
         {
-            StoreCreateOutcome.Created => new CreateOrderResult(storeResult.StatusCode, storeResult.ResponseBody, IsReplay: false, IsConflict: false),
-            StoreCreateOutcome.Replayed => new CreateOrderResult(storeResult.StatusCode, storeResult.ResponseBody, IsReplay: true, IsConflict: false),
-            StoreCreateOutcome.Conflict => new CreateOrderResult(422, storeResult.ResponseBody, IsReplay: false, IsConflict: true),
-            _ => throw new InvalidOperationException($"Unsupported store outcome: {storeResult.Outcome}")
-        };
+            case StoreCreateOutcome.Created:
+                _logger.LogInformation(
+                    "Order created with outbox event. OrderId={OrderId} CorrelationId={CorrelationId} Amount={Amount} Currency={Currency}",
+                    order.Id, correlationId, order.Amount, order.Currency);
+                return new CreateOrderResult(storeResult.StatusCode, storeResult.ResponseBody, IsReplay: false, IsConflict: false, correlationId);
+
+            case StoreCreateOutcome.Replayed:
+                _logger.LogInformation(
+                    "Idempotent replay served. IdempotencyKey={IdempotencyKey} CorrelationId={CorrelationId}",
+                    trimmedKey, correlationId);
+                return new CreateOrderResult(storeResult.StatusCode, storeResult.ResponseBody, IsReplay: true, IsConflict: false, correlationId);
+
+            case StoreCreateOutcome.Conflict:
+                _logger.LogWarning(
+                    "Idempotency key conflict detected. IdempotencyKey={IdempotencyKey} CorrelationId={CorrelationId}",
+                    trimmedKey, correlationId);
+                return new CreateOrderResult(422, storeResult.ResponseBody, IsReplay: false, IsConflict: true, correlationId);
+
+            default:
+                throw new InvalidOperationException($"Unsupported store outcome: {storeResult.Outcome}");
+        }
     }
 
     public static string ComputeRequestHash(Guid customerId, decimal amount, string currency)
