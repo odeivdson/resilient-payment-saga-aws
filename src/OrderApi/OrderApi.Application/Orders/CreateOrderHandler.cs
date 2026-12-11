@@ -39,8 +39,9 @@ public sealed class CreateOrderHandler
         }
 
         var now = _timeProvider.GetUtcNow();
+        var correlationId = command.CorrelationId is { } cid && cid != Guid.Empty ? cid : Guid.NewGuid();
         var order = Order.Create(command.CustomerId, command.Amount, command.Currency, now);
-        var outboxMessage = OutboxMessage.CreateOrderCreated(order, now);
+        var outboxMessage = OutboxMessage.CreateOrderCreated(order, correlationId, now);
 
         var requestHash = ComputeRequestHash(command.CustomerId, order.Amount, order.Currency);
         var responseBody = JsonSerializer.Serialize(new

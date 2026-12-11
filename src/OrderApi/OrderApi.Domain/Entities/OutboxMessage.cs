@@ -33,13 +33,14 @@ public sealed class OutboxMessage
         PublishedAt = publishedAt;
     }
 
-    public static OutboxMessage CreateOrderCreated(Order order, DateTimeOffset utcNow)
+    public static OutboxMessage CreateOrderCreated(Order order, Guid correlationId, DateTimeOffset utcNow)
     {
         var eventId = Guid.NewGuid();
         var payload = JsonSerializer.Serialize(new
         {
             eventId,
             eventType = "OrderCreated",
+            correlationId,
             orderId = order.Id,
             customerId = order.CustomerId,
             amount = order.Amount,

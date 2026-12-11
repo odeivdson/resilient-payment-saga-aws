@@ -8,6 +8,7 @@
   "required": [
     "eventId",
     "eventType",
+    "correlationId",
     "orderId",
     "customerId",
     "amount",
@@ -22,6 +23,10 @@
     "eventType": {
       "type": "string",
       "const": "OrderCreated"
+    },
+    "correlationId": {
+      "type": "string",
+      "format": "uuid"
     },
     "orderId": {
       "type": "string",

@@ -12,11 +12,13 @@ public sealed class CreateOrderHandlerTests
     {
         var store = new InMemoryOrderStore();
         var handler = new CreateOrderHandler(store);
+        var correlationId = Guid.NewGuid();
         var command = new CreateOrderCommand(
             IdempotencyKey: "req-001",
             CustomerId: Guid.NewGuid(),
             Amount: 149.90m,
-            Currency: "cad");
+            Currency: "cad",
+            CorrelationId: correlationId);
 
         var result = await handler.HandleAsync(command);
 
@@ -26,6 +28,7 @@ public sealed class CreateOrderHandlerTests
         Assert.Single(store.Orders);
         Assert.Single(store.OutboxMessages);
         Assert.Equal("OrderCreated", store.OutboxMessages[0].EventType);
+        Assert.Contains(correlationId.ToString(), store.OutboxMessages[0].Payload);
         Assert.Equal("CAD", store.Orders[0].Currency);
     }
 

@@ -42,14 +42,26 @@ app.MapPost("/api/v1/orders", async (
 
     try
     {
+        Guid? correlationId = null;
+        if (httpContext.Request.Headers.TryGetValue("X-Correlation-Id", out var correlationHeader) &&
+            Guid.TryParse(correlationHeader.ToString(), out var parsedCorrelationId))
+        {
+            correlationId = parsedCorrelationId;
+        }
+
         var command = new CreateOrderCommand(
             IdempotencyKey: idempotencyKeyValues.ToString(),
             CustomerId: request.CustomerId,
             Amount: request.Amount,
-            Currency: request.Currency);
+            Currency: request.Currency,
+            CorrelationId: correlationId);
 
         var result = await handler.HandleAsync(command, cancellationToken);
         httpContext.Response.Headers["X-Idempotency-Replayed"] = result.IsReplay ? "true" : "false";
+        if (correlationId is not null)
+        {
+            httpContext.Response.Headers["X-Correlation-Id"] = correlationId.Value.ToString();
+        }
 
         return Results.Content(result.ResponseBody, "application/json", statusCode: result.StatusCode);
     }
