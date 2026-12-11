@@ -1,4 +1,3 @@
-using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 using OrderApi.Application.Abstractions;
@@ -9,9 +8,41 @@ namespace OrderApi.Infrastructure.Persistence;
 
 /// <summary>
 /// PostgreSQL-backed transactional store for Orders, Outbox Messages, and Idempotency Keys.
+/// Uses a single-round-trip writeable CTE to atomically enforce idempotency and write order + outbox.
 /// </summary>
 public sealed class PostgresOrderStore : IOrderStore
 {
+    private const string ConflictResponseJson =
+        """{"error":"idempotency_conflict","message":"Idempotency-Key was already used with a different request payload."}""";
+
+    private const string CreateOrderCteSql = """
+        WITH ins_idemp AS (
+            INSERT INTO idempotency_keys (key, request_hash, response_status, response_body, created_at, expires_at)
+            VALUES (@key, @request_hash, @response_status, @response_body::jsonb, @created_at, @expires_at)
+            ON CONFLICT (key) DO NOTHING
+            RETURNING key
+        ),
+        ins_order AS (
+            INSERT INTO orders (id, customer_id, amount, currency, status, created_at, updated_at)
+            SELECT @order_id, @customer_id, @amount, @currency, @status, @created_at, @updated_at
+            WHERE EXISTS (SELECT 1 FROM ins_idemp)
+        ),
+        ins_outbox AS (
+            INSERT INTO outbox_messages (id, aggregate_type, aggregate_id, event_type, payload, created_at, published_at)
+            SELECT @outbox_id, @aggregate_type, @order_id, @event_type, @payload::jsonb, @created_at, NULL
+            WHERE EXISTS (SELECT 1 FROM ins_idemp)
+        )
+        SELECT
+            EXISTS (SELECT 1 FROM ins_idemp) AS inserted,
+            existing.request_hash,
+            existing.response_status,
+            existing.response_body::text
+        FROM (SELECT 1) AS dummy
+        LEFT JOIN idempotency_keys existing
+            ON existing.key = @key
+            AND NOT EXISTS (SELECT 1 FROM ins_idemp);
+        """;
+
     private readonly NpgsqlDataSource _dataSource;
 
     public PostgresOrderStore(NpgsqlDataSource dataSource)
@@ -25,107 +56,56 @@ public sealed class PostgresOrderStore : IOrderStore
         IdempotencyRecord idempotencyRecord,
         CancellationToken cancellationToken = default)
     {
-        await using var connection = await _dataSource.OpenConnectionAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var cmd = _dataSource.CreateCommand(CreateOrderCteSql);
+        cmd.Parameters.AddWithValue("key", idempotencyRecord.Key);
+        cmd.Parameters.AddWithValue("request_hash", idempotencyRecord.RequestHash);
+        cmd.Parameters.AddWithValue("response_status", idempotencyRecord.ResponseStatus);
+        cmd.Parameters.AddWithValue("response_body", NpgsqlDbType.Jsonb, idempotencyRecord.ResponseBody);
+        cmd.Parameters.AddWithValue("created_at", idempotencyRecord.CreatedAt);
+        cmd.Parameters.AddWithValue("expires_at", idempotencyRecord.ExpiresAt);
 
-        const string insertIdempotencySql = """
-            INSERT INTO idempotency_keys (key, request_hash, response_status, response_body, created_at, expires_at)
-            VALUES (@key, @request_hash, @response_status, @response_body::jsonb, @created_at, @expires_at)
-            ON CONFLICT (key) DO NOTHING
-            RETURNING key;
-            """;
+        cmd.Parameters.AddWithValue("order_id", order.Id);
+        cmd.Parameters.AddWithValue("customer_id", order.CustomerId);
+        cmd.Parameters.AddWithValue("amount", order.Amount);
+        cmd.Parameters.AddWithValue("currency", order.Currency);
+        cmd.Parameters.AddWithValue("status", order.Status.ToString().ToUpperInvariant());
+        cmd.Parameters.AddWithValue("updated_at", order.UpdatedAt);
 
-        string? insertedKey;
-        await using (var idempCmd = new NpgsqlCommand(insertIdempotencySql, connection, transaction))
+        cmd.Parameters.AddWithValue("outbox_id", outboxMessage.Id);
+        cmd.Parameters.AddWithValue("aggregate_type", outboxMessage.AggregateType);
+        cmd.Parameters.AddWithValue("event_type", outboxMessage.EventType);
+        cmd.Parameters.AddWithValue("payload", NpgsqlDbType.Jsonb, outboxMessage.Payload);
+
+        await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
         {
-            idempCmd.Parameters.AddWithValue("key", idempotencyRecord.Key);
-            idempCmd.Parameters.AddWithValue("request_hash", idempotencyRecord.RequestHash);
-            idempCmd.Parameters.AddWithValue("response_status", idempotencyRecord.ResponseStatus);
-            idempCmd.Parameters.AddWithValue("response_body", NpgsqlDbType.Jsonb, idempotencyRecord.ResponseBody);
-            idempCmd.Parameters.AddWithValue("created_at", idempotencyRecord.CreatedAt);
-            idempCmd.Parameters.AddWithValue("expires_at", idempotencyRecord.ExpiresAt);
-
-            insertedKey = (string?)await idempCmd.ExecuteScalarAsync(cancellationToken);
+            throw new InvalidOperationException("Unexpected empty result from atomic order CTE.");
         }
 
-        if (insertedKey is null)
+        var inserted = reader.GetBoolean(0);
+        if (inserted)
         {
-            const string selectExistingSql = """
-                SELECT request_hash, response_status, response_body::text
-                FROM idempotency_keys
-                WHERE key = @key;
-                """;
-
-            await using var selectCmd = new NpgsqlCommand(selectExistingSql, connection, transaction);
-            selectCmd.Parameters.AddWithValue("key", idempotencyRecord.Key);
-
-            await using var reader = await selectCmd.ExecuteReaderAsync(cancellationToken);
-            if (!await reader.ReadAsync(cancellationToken))
-            {
-                throw new InvalidOperationException("Idempotency key conflict occurred but existing record could not be read.");
-            }
-
-            var existingHash = reader.GetString(0);
-            var existingStatus = reader.GetInt32(1);
-            var existingBody = reader.GetString(2);
-
-            await reader.CloseAsync();
-            await transaction.RollbackAsync(cancellationToken);
-
-            if (!string.Equals(existingHash, idempotencyRecord.RequestHash, StringComparison.Ordinal))
-            {
-                var conflictBody = JsonSerializer.Serialize(new
-                {
-                    error = "idempotency_conflict",
-                    message = "Idempotency-Key was already used with a different request payload."
-                });
-                return new StoreCreateResult(StoreCreateOutcome.Conflict, 422, conflictBody);
-            }
-
-            return new StoreCreateResult(StoreCreateOutcome.Replayed, existingStatus, existingBody);
+            return new StoreCreateResult(
+                StoreCreateOutcome.Created,
+                idempotencyRecord.ResponseStatus,
+                idempotencyRecord.ResponseBody);
         }
 
-        const string insertOrderSql = """
-            INSERT INTO orders (id, customer_id, amount, currency, status, created_at, updated_at)
-            VALUES (@id, @customer_id, @amount, @currency, @status, @created_at, @updated_at);
-            """;
-
-        await using (var orderCmd = new NpgsqlCommand(insertOrderSql, connection, transaction))
+        if (reader.IsDBNull(1))
         {
-            orderCmd.Parameters.AddWithValue("id", order.Id);
-            orderCmd.Parameters.AddWithValue("customer_id", order.CustomerId);
-            orderCmd.Parameters.AddWithValue("amount", order.Amount);
-            orderCmd.Parameters.AddWithValue("currency", order.Currency);
-            orderCmd.Parameters.AddWithValue("status", order.Status.ToString().ToUpperInvariant());
-            orderCmd.Parameters.AddWithValue("created_at", order.CreatedAt);
-            orderCmd.Parameters.AddWithValue("updated_at", order.UpdatedAt);
-
-            await orderCmd.ExecuteNonQueryAsync(cancellationToken);
+            throw new InvalidOperationException("Idempotency key conflict occurred but existing record could not be read.");
         }
 
-        const string insertOutboxSql = """
-            INSERT INTO outbox_messages (id, aggregate_type, aggregate_id, event_type, payload, created_at, published_at)
-            VALUES (@id, @aggregate_type, @aggregate_id, @event_type, @payload::jsonb, @created_at, NULL);
-            """;
+        var existingHash = reader.GetString(1);
+        var existingStatus = reader.GetInt32(2);
+        var existingBody = reader.GetString(3);
 
-        await using (var outboxCmd = new NpgsqlCommand(insertOutboxSql, connection, transaction))
+        if (!string.Equals(existingHash, idempotencyRecord.RequestHash, StringComparison.Ordinal))
         {
-            outboxCmd.Parameters.AddWithValue("id", outboxMessage.Id);
-            outboxCmd.Parameters.AddWithValue("aggregate_type", outboxMessage.AggregateType);
-            outboxCmd.Parameters.AddWithValue("aggregate_id", outboxMessage.AggregateId);
-            outboxCmd.Parameters.AddWithValue("event_type", outboxMessage.EventType);
-            outboxCmd.Parameters.AddWithValue("payload", NpgsqlDbType.Jsonb, outboxMessage.Payload);
-            outboxCmd.Parameters.AddWithValue("created_at", outboxMessage.CreatedAt);
-
-            await outboxCmd.ExecuteNonQueryAsync(cancellationToken);
+            return new StoreCreateResult(StoreCreateOutcome.Conflict, 422, ConflictResponseJson);
         }
 
-        await transaction.CommitAsync(cancellationToken);
-
-        return new StoreCreateResult(
-            StoreCreateOutcome.Created,
-            idempotencyRecord.ResponseStatus,
-            idempotencyRecord.ResponseBody);
+        return new StoreCreateResult(StoreCreateOutcome.Replayed, existingStatus, existingBody);
     }
 
     public async Task<OrderDto?> GetOrderByIdAsync(Guid orderId, CancellationToken cancellationToken = default)

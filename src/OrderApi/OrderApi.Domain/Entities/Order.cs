@@ -60,7 +60,10 @@ public sealed class Order
         }
 
         var normalizedCurrency = currency.Trim().ToUpperInvariant();
-        if (normalizedCurrency.Length != 3 || !normalizedCurrency.All(char.IsAsciiLetterUpper))
+        if (normalizedCurrency.Length != 3 ||
+            !char.IsAsciiLetterUpper(normalizedCurrency[0]) ||
+            !char.IsAsciiLetterUpper(normalizedCurrency[1]) ||
+            !char.IsAsciiLetterUpper(normalizedCurrency[2]))
         {
             throw new InvalidCurrencyException();
         }

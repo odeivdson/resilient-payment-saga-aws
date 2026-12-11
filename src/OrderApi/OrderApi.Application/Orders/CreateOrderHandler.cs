@@ -13,7 +13,7 @@ namespace OrderApi.Application.Orders;
 /// Handles order creation with deterministic request hashing, idempotency enforcement,
 /// and transactional outbox message creation.
 /// </summary>
-public sealed class CreateOrderHandler
+public sealed partial class CreateOrderHandler
 {
     private static readonly TimeSpan IdempotencyTtl = TimeSpan.FromHours(24);
     private readonly IOrderStore _store;
@@ -51,15 +51,15 @@ public sealed class CreateOrderHandler
         var outboxMessage = OutboxMessage.CreateOrderCreated(order, correlationId, now);
 
         var requestHash = ComputeRequestHash(command.CustomerId, order.Amount, order.Currency);
-        var responseBody = JsonSerializer.Serialize(new
-        {
-            orderId = order.Id,
-            customerId = order.CustomerId,
-            amount = order.Amount,
-            currency = order.Currency,
-            status = order.Status.ToString().ToUpperInvariant(),
-            createdAt = order.CreatedAt
-        });
+        var responseBody = JsonSerializer.Serialize(
+            new OrderAcceptedResponse(
+                OrderId: order.Id,
+                CustomerId: order.CustomerId,
+                Amount: order.Amount,
+                Currency: order.Currency,
+                Status: order.Status.ToString().ToUpperInvariant(),
+                CreatedAt: order.CreatedAt),
+            ApplicationJsonContext.Default.OrderAcceptedResponse);
 
         var idempotencyRecord = new IdempotencyRecord(
             key: trimmedKey,
@@ -78,21 +78,15 @@ public sealed class CreateOrderHandler
         switch (storeResult.Outcome)
         {
             case StoreCreateOutcome.Created:
-                _logger.LogInformation(
-                    "Order created with outbox event. OrderId={OrderId} CorrelationId={CorrelationId} Amount={Amount} Currency={Currency}",
-                    order.Id, correlationId, order.Amount, order.Currency);
+                LogOrderCreated(_logger, order.Id, correlationId, order.Amount, order.Currency);
                 return new CreateOrderResult(storeResult.StatusCode, storeResult.ResponseBody, IsReplay: false, IsConflict: false, correlationId);
 
             case StoreCreateOutcome.Replayed:
-                _logger.LogInformation(
-                    "Idempotent replay served. IdempotencyKey={IdempotencyKey} CorrelationId={CorrelationId}",
-                    trimmedKey, correlationId);
+                LogIdempotentReplay(_logger, trimmedKey, correlationId);
                 return new CreateOrderResult(storeResult.StatusCode, storeResult.ResponseBody, IsReplay: true, IsConflict: false, correlationId);
 
             case StoreCreateOutcome.Conflict:
-                _logger.LogWarning(
-                    "Idempotency key conflict detected. IdempotencyKey={IdempotencyKey} CorrelationId={CorrelationId}",
-                    trimmedKey, correlationId);
+                LogIdempotencyConflict(_logger, trimmedKey, correlationId);
                 return new CreateOrderResult(422, storeResult.ResponseBody, IsReplay: false, IsConflict: true, correlationId);
 
             default:
@@ -106,4 +100,13 @@ public sealed class CreateOrderHandler
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
         return Convert.ToHexStringLower(bytes);
     }
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Order created with outbox event. OrderId={OrderId} CorrelationId={CorrelationId} Amount={Amount} Currency={Currency}")]
+    private static partial void LogOrderCreated(ILogger logger, Guid orderId, Guid correlationId, decimal amount, string currency);
+
+    [LoggerMessage(Level = LogLevel.Information, Message = "Idempotent replay served. IdempotencyKey={IdempotencyKey} CorrelationId={CorrelationId}")]
+    private static partial void LogIdempotentReplay(ILogger logger, string idempotencyKey, Guid correlationId);
+
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Idempotency key conflict detected. IdempotencyKey={IdempotencyKey} CorrelationId={CorrelationId}")]
+    private static partial void LogIdempotencyConflict(ILogger logger, string idempotencyKey, Guid correlationId);
 }

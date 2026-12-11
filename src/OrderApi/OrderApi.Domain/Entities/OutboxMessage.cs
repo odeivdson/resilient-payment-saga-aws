@@ -1,4 +1,5 @@
 using System.Text.Json;
+using OrderApi.Domain.Serialization;
 
 namespace OrderApi.Domain.Entities;
 
@@ -36,17 +37,17 @@ public sealed class OutboxMessage
     public static OutboxMessage CreateOrderCreated(Order order, Guid correlationId, DateTimeOffset utcNow)
     {
         var eventId = Guid.NewGuid();
-        var payload = JsonSerializer.Serialize(new
-        {
-            eventId,
-            eventType = "OrderCreated",
-            correlationId,
-            orderId = order.Id,
-            customerId = order.CustomerId,
-            amount = order.Amount,
-            currency = order.Currency,
-            occurredAt = utcNow
-        });
+        var payload = JsonSerializer.Serialize(
+            new OrderCreatedEventPayload(
+                EventId: eventId,
+                EventType: "OrderCreated",
+                CorrelationId: correlationId,
+                OrderId: order.Id,
+                CustomerId: order.CustomerId,
+                Amount: order.Amount,
+                Currency: order.Currency,
+                OccurredAt: utcNow),
+            DomainJsonContext.Default.OrderCreatedEventPayload);
 
         return new OutboxMessage(
             id: eventId,
