@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  dotnet-order-api:
+    name: .NET OrderApi (Build & Test)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+      - run: dotnet test src/OrderApi/OrderApi.slnx --configuration Release
+
+  go-workers:
+    name: Go OutboxRelay & PaymentWorker (Test & Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Test & build OutboxRelay
+        working-directory: src/OutboxRelay
+        run: |
+          go test -race -v ./...
+          go build ./...
+      - name: Test & build PaymentWorker
+        working-directory: src/PaymentWorker
+        run: |
+          go test -race -v ./...
+          go build ./...
+
+  terraform-validate-and-scan:
+    name: Terraform Validate & Trivy Security Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: "1.10.0"
+      - name: Terraform fmt & validate
+        working-directory: infra/terraform
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false
+          terraform validate
+      - name: Run Trivy IaC misconfiguration scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: "config"
+          scan-ref: "infra/terraform"
+          severity: "HIGH,CRITICAL"
+          exit-code: "1"

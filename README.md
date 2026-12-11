@@ -1,6 +1,6 @@
 # resilient-payment-saga-aws
 
-![Status](https://img.shields.io/badge/Status-In%20Progress-yellow)
+![Status](https://img.shields.io/badge/Status-Ready-brightgreen)
 ![AWS](https://img.shields.io/badge/Cloud-AWS-orange)
 ![IaC](https://img.shields.io/badge/IaC-Terraform-purple)
 
@@ -46,19 +46,61 @@ flowchart LR
 
 ---
 
-## Planned Repository Structure
+## Repository Structure
 
 ```text
+├── .github/workflows/     # CI pipeline (.NET, Go, Terraform validate, Trivy scan)
+├── contracts/             # Versioned JSON Schema event contracts (OrderCreated v1)
 ├── docs/
 │   └── adr/               # Architecture Decision Records & FinOps notes
 ├── infra/
-│   └── terraform/         # AWS infrastructure modules (SNS, SQS/DLQ, IAM, RDS/ECS)
+│   ├── localstack/        # LocalStack SNS/SQS/DLQ bootstrap script
+│   ├── sql/               # PostgreSQL initial schema & partial outbox index
+│   └── terraform/         # AWS infrastructure modules (SNS, SQS/DLQ, KMS, IAM, RDS)
 ├── src/
-│   ├── OrderApi/          # .NET API (DDD / Clean Architecture)
-│   ├── OutboxRelay/       # Go Outbox Relay (PostgreSQL -> SNS/SQS)
-│   └── PaymentWorker/     # Go Payment Consumer (SQS + Idempotency + DLQ)
-├── tests/                 # Integration & failure/retry tests
-└── docker-compose.yml     # Local development environment (PostgreSQL + LocalStack)
+│   ├── OrderApi/          # .NET 10 API (DDD / Clean Architecture + Swagger + xUnit)
+│   ├── OutboxRelay/       # Go Outbox Relay (PostgreSQL -> SNS + unit tests)
+│   └── PaymentWorker/     # Go Payment Consumer (SQS + Idempotency + DLQ + unit tests)
+├── tests/                 # End-to-end integration & DLQ verification scripts
+└── docker-compose.yml     # Local environment (PostgreSQL + LocalStack + .NET + Go)
+```
+
+---
+
+## Quick Start
+
+### 1. Run the Full Saga Locally (Docker Compose + LocalStack)
+
+```powershell
+# Start PostgreSQL, LocalStack (SNS/SQS/DLQ), OrderApi, OutboxRelay, and PaymentWorker
+docker compose up -d --build --wait
+
+# Open interactive Swagger UI
+# http://localhost:8080/swagger
+
+# Run automated E2E verification (Happy Path -> PAID, Idempotency Replay/Conflict, Poison Pill -> DLQ)
+.\tests\e2e_smoke.ps1
+
+# Tear down
+docker compose down -v
+```
+
+### 2. Run Unit Tests & Terraform Validation
+
+```powershell
+# .NET OrderApi unit tests
+dotnet test src/OrderApi/OrderApi.slnx
+
+# Go OutboxRelay & PaymentWorker unit tests
+cd src/OutboxRelay && go test -v ./... && cd ../..
+cd src/PaymentWorker && go test -v ./... && cd ../..
+
+# Terraform & Trivy IaC security validation
+cd infra/terraform
+terraform init -backend=false
+terraform fmt -check -recursive
+terraform validate
+trivy config --severity HIGH,CRITICAL .
 ```
 
 ---
@@ -69,5 +111,5 @@ flowchart LR
 - [x] ADRs (Transactional Outbox, SQS/SNS vs. Kafka, Idempotency & DLQ, FinOps estimate)
 - [x] .NET Order API (Clean Architecture, DDD, PostgreSQL Outbox & Idempotency)
 - [x] Go Outbox Relay & Payment Worker (SQS/SNS + DLQ poison-pill handling)
-- [ ] Terraform modules (API Gateway, SQS/SNS + DLQ, RDS, ECS/IAM least privilege)
-- [ ] Local Docker Compose + LocalStack & automated integration tests for failure/retry scenarios
+- [x] Terraform modules (SNS/SQS + DLQ, KMS, RDS, IAM least privilege, CloudWatch Alarm)
+- [x] Local Docker Compose + LocalStack & automated E2E tests for failure/retry scenarios + CI
