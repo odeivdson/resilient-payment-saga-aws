@@ -4,6 +4,15 @@ This directory holds cross-service integration and failure/retry scenario tests 
 
 ## Running E2E Verification Locally
 
+### macOS / Linux (Bash)
+```bash
+docker compose up -d --build --wait
+chmod +x ./tests/e2e_smoke.sh && ./tests/e2e_smoke.sh
+docker compose down -v
+```
+*(Or simply `make up && make e2e && make down`.)*
+
+### Windows (PowerShell)
 1. Start the local stack:
    ```powershell
    docker compose up -d --build --wait

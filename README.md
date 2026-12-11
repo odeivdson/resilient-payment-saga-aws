@@ -75,36 +75,38 @@ flowchart LR
 
 ### 1. Run the Full Saga Locally (Docker Compose + LocalStack)
 
-```powershell
+**macOS / Linux:**
+```bash
 # Start PostgreSQL, LocalStack (SNS/SQS/DLQ), OrderApi, OutboxRelay, and PaymentWorker
-docker compose up -d --build --wait
+make up
 
-# Open interactive Swagger UI
-# http://localhost:8080/swagger
+# Open interactive Swagger UI: http://localhost:8080/swagger
 
 # Run automated E2E verification (Happy Path -> PAID, Idempotency Replay/Conflict, Poison Pill -> DLQ)
-powershell -ExecutionPolicy Bypass -File .\tests\e2e_smoke.ps1
+make e2e
 
 # Tear down
+make down
+```
+
+**Windows (PowerShell):**
+```powershell
+docker compose up -d --build --wait
+powershell -ExecutionPolicy Bypass -File .\tests\e2e_smoke.ps1
 docker compose down -v
 ```
 
 ### 2. Run Unit Tests & Terraform Validation
 
-```powershell
-# .NET OrderApi unit tests
+```bash
+# Run all unit tests (or `make test` on macOS/Linux)
 dotnet test src/OrderApi/OrderApi.slnx
+(cd src/OutboxRelay && go test -v ./...)
+(cd src/PaymentWorker && go test -v ./...)
 
-# Go OutboxRelay & PaymentWorker unit tests
-cd src/OutboxRelay && go test -v ./... && cd ../..
-cd src/PaymentWorker && go test -v ./... && cd ../..
-
-# Terraform & Trivy IaC security validation
-cd infra/terraform
-terraform init -backend=false
-terraform fmt -check -recursive
-terraform validate
-trivy config --severity HIGH,CRITICAL .
+# Terraform & Trivy IaC security validation (or `make tf-validate` on macOS/Linux)
+(cd infra/terraform && terraform init -backend=false && terraform fmt -check -recursive && terraform validate)
+trivy config --severity HIGH,CRITICAL infra/terraform
 ```
 
 ---
