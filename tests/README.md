@@ -17,6 +17,20 @@ This directory holds cross-service integration and failure/retry scenario tests 
    docker compose down -v
    ```
 
+### Troubleshooting: PowerShell Script Execution Permission (Windows)
+
+If running `.\tests\e2e_smoke.ps1` directly fails with `running scripts is disabled on this system` (`PSSecurityException` / `UnauthorizedAccess`):
+
+- **Option A (Recommended, one-time for your user, no Admin required):**
+  ```powershell
+  Set-ExecutionPolicy -Scope CurrentUser -ExecutionPolicy RemoteSigned
+  .\tests\e2e_smoke.ps1
+  ```
+- **Option B (One-off bypass without changing your system policy):**
+  ```powershell
+  powershell -ExecutionPolicy Bypass -File .\tests\e2e_smoke.ps1
+  ```
+
 Service-level unit tests are co-located with their respective services:
 - `.NET OrderApi`: `src/OrderApi/OrderApi.UnitTests/`
 - `Go OutboxRelay`: `src/OutboxRelay/internal/relay/relay_test.go`
