@@ -164,6 +164,9 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 func decodeOrderCreated(rawBody string) (OrderCreatedEvent, error) {
 	var direct OrderCreatedEvent
 	if err := json.Unmarshal([]byte(rawBody), &direct); err == nil && direct.OrderID != "" {
+		if err := validateOrderCreated(direct); err != nil {
+			return OrderCreatedEvent{}, err
+		}
 		return direct, nil
 	}
 
@@ -178,5 +181,18 @@ func decodeOrderCreated(rawBody string) (OrderCreatedEvent, error) {
 	if err := json.Unmarshal([]byte(snsEnvelope.Message), &direct); err != nil || direct.OrderID == "" {
 		return OrderCreatedEvent{}, errors.New("invalid OrderCreated inner SNS message")
 	}
+	if err := validateOrderCreated(direct); err != nil {
+		return OrderCreatedEvent{}, err
+	}
 	return direct, nil
+}
+
+func validateOrderCreated(event OrderCreatedEvent) error {
+	if event.Amount <= 0 {
+		return errors.New("invalid OrderCreated amount: must be positive")
+	}
+	if len(event.Currency) != 3 {
+		return errors.New("invalid OrderCreated currency: must be 3-letter ISO code")
+	}
+	return nil
 }

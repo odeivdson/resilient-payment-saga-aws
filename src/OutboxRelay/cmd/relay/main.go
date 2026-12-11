@@ -36,10 +36,15 @@ func main() {
 
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
-		logger.Error("failed to connect to PostgreSQL", "error", err)
+		logger.Error("failed to create PostgreSQL pool", "errorCode", "db_pool_init_failed", "error", err)
 		os.Exit(1)
 	}
 	defer pool.Close()
+
+	if err := pool.Ping(ctx); err != nil {
+		logger.Error("failed to ping PostgreSQL on startup", "errorCode", "db_connection_failed", "error", err)
+		os.Exit(1)
+	}
 
 	awsCfg, err := loadAWSConfig(ctx, region, endpointURL)
 	if err != nil {

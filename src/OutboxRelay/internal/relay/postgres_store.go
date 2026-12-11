@@ -42,7 +42,7 @@ func (p *postgresBatchTx) FetchUnpublished(ctx context.Context, limit int) ([]Ou
 	}
 	defer rows.Close()
 
-	var records []OutboxRecord
+	records := make([]OutboxRecord, 0, limit)
 	for rows.Next() {
 		var rec OutboxRecord
 		if err := rows.Scan(
@@ -64,10 +64,11 @@ func (p *postgresBatchTx) MarkPublished(ctx context.Context, ids []string) error
 	if len(ids) == 0 {
 		return nil
 	}
+	// Cast the parameter array to uuid[] (not the column) so PostgreSQL uses the PK index.
 	const query = `
 		UPDATE outbox_messages
 		SET published_at = NOW()
-		WHERE id::text = ANY($1)
+		WHERE id = ANY($1::uuid[])
 	`
 	_, err := p.tx.Exec(ctx, query, ids)
 	return err

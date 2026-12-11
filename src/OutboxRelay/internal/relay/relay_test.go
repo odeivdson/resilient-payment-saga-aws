@@ -163,4 +163,25 @@ func TestRunOnce_PartialPublishFailureMarksOnlySucceeded(t *testing.T) {
 	if !tx.committed || len(tx.markedIDs) != 1 || tx.markedIDs[0] != "outbox-1" {
 		t.Fatalf("expected only outbox-1 marked & committed, got marked=%v committed=%v", tx.markedIDs, tx.committed)
 	}
+	if !errors.Is(err, ErrPublishFailed) {
+		t.Fatalf("expected ErrPublishFailed, got %v", err)
+	}
+}
+
+func TestRunOnce_InvalidPayloadReturnsErrInvalidOutboxRecord(t *testing.T) {
+	tx := &fakeBatchTx{
+		records: []OutboxRecord{
+			{ID: "outbox-bad", EventType: "OrderCreated", Payload: []byte(`{bad json`)},
+		},
+	}
+	pub := &fakePublisher{}
+	r := NewRelay(&fakeStore{tx: tx}, pub, discardLogger(), 10)
+
+	count, err := r.RunOnce(context.Background())
+	if !errors.Is(err, ErrInvalidOutboxRecord) {
+		t.Fatalf("expected ErrInvalidOutboxRecord, got %v", err)
+	}
+	if count != 0 || len(pub.calls) != 0 {
+		t.Fatalf("expected 0 published events on invalid payload")
+	}
 }
