@@ -1,0 +1,82 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: payment-saga-postgres
+    environment:
+      POSTGRES_DB: payment_saga
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./infra/sql/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d payment_saga"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  localstack:
+    image: localstack/localstack:4.2
+    container_name: payment-saga-localstack
+    environment:
+      SERVICES: sns,sqs
+      AWS_DEFAULT_REGION: us-east-1
+    ports:
+      - "4566:4566"
+    volumes:
+      - ./infra/localstack/init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh:ro
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal sqs get-queue-url --queue-name payment-processing-queue >/dev/null 2>&1"]
+      interval: 5s
+      timeout: 5s
+      retries: 15
+
+  order-api:
+    build:
+      context: .
+      dockerfile: src/OrderApi/OrderApi.Api/Dockerfile
+    container_name: payment-saga-order-api
+    environment:
+      ASPNETCORE_ENVIRONMENT: Development
+      ENABLE_SWAGGER: "true"
+      POSTGRES_CONNECTION_STRING: Host=postgres;Port=5432;Database=payment_saga;Username=postgres;Password=postgres
+    ports:
+      - "8080:8080"
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  outbox-relay:
+    build:
+      context: .
+      dockerfile: src/OutboxRelay/Dockerfile
+    container_name: payment-saga-outbox-relay
+    environment:
+      POSTGRES_DSN: postgres://postgres:postgres@postgres:5432/payment_saga?sslmode=disable
+      SNS_TOPIC_ARN: arn:aws:sns:us-east-1:000000000000:order-events
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://localstack:4566
+      POLL_INTERVAL_MS: "500"
+      BATCH_SIZE: "20"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+
+  payment-worker:
+    build:
+      context: .
+      dockerfile: src/PaymentWorker/Dockerfile
+    container_name: payment-saga-payment-worker
+    environment:
+      POSTGRES_DSN: postgres://postgres:postgres@postgres:5432/payment_saga?sslmode=disable
+      SQS_QUEUE_URL: http://localstack:4566/000000000000/payment-processing-queue
+      AWS_REGION: us-east-1
+      AWS_ENDPOINT_URL: http://localstack:4566
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
