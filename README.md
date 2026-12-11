@@ -68,6 +68,6 @@ flowchart LR
 - [x] Repository & architecture scope definition
 - [x] ADRs (Transactional Outbox, SQS/SNS vs. Kafka, Idempotency & DLQ, FinOps estimate)
 - [x] .NET Order API (Clean Architecture, DDD, PostgreSQL Outbox & Idempotency)
-- [ ] Go Outbox Relay & Payment Worker (SQS/SNS + DLQ poison-pill handling)
+- [x] Go Outbox Relay & Payment Worker (SQS/SNS + DLQ poison-pill handling)
 - [ ] Terraform modules (API Gateway, SQS/SNS + DLQ, RDS, ECS/IAM least privilege)
 - [ ] Local Docker Compose + LocalStack & automated integration tests for failure/retry scenarios
