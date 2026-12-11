@@ -1,0 +1,11 @@
+**/.git
+**/.vs
+**/.vscode
+**/.idea
+**/bin
+**/obj
+**/TestResults
+**/.terraform
+*.tfstate
+*.tfstate.*
+localstack-data

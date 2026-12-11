@@ -79,7 +79,7 @@ docker compose up -d --build --wait
 # http://localhost:8080/swagger
 
 # Run automated E2E verification (Happy Path -> PAID, Idempotency Replay/Conflict, Poison Pill -> DLQ)
-.\tests\e2e_smoke.ps1
+powershell -ExecutionPolicy Bypass -File .\tests\e2e_smoke.ps1
 
 # Tear down
 docker compose down -v

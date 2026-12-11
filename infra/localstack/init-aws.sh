@@ -12,11 +12,16 @@ DLQ_ARN=$(awslocal sqs get-queue-attributes \
   --attribute-names QueueArn \
   --query 'Attributes.QueueArn' --output text)
 
-REDRIVE_POLICY=$(printf '{"deadLetterTargetArn":"%s","maxReceiveCount":"3"}' "$DLQ_ARN")
+cat <<EOF > /tmp/queue-attrs.json
+{
+  "VisibilityTimeout": "5",
+  "RedrivePolicy": "{\"deadLetterTargetArn\":\"${DLQ_ARN}\",\"maxReceiveCount\":\"3\"}"
+}
+EOF
 
 QUEUE_URL=$(awslocal sqs create-queue \
   --queue-name payment-processing-queue \
-  --attributes "VisibilityTimeout=5,RedrivePolicy=${REDRIVE_POLICY//\"/\\\"}" \
+  --attributes file:///tmp/queue-attrs.json \
   --query 'QueueUrl' --output text)
 
 QUEUE_ARN=$(awslocal sqs get-queue-attributes \

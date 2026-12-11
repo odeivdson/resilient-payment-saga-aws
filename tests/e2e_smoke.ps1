@@ -69,10 +69,16 @@ if ($poisonResp.StatusCode -ne 202) { throw "Expected 202 for poison order, got 
 $poisonOrderId = ($poisonResp.Content | ConvertFrom-Json).orderId
 
 $dlqUrl = "$LocalStackUrl/000000000000/payment-processing-dlq"
+if (-not $env:AWS_ACCESS_KEY_ID) { $env:AWS_ACCESS_KEY_ID = "test" }
+if (-not $env:AWS_SECRET_ACCESS_KEY) { $env:AWS_SECRET_ACCESS_KEY = "test" }
+
 $dlqFound = $false
 for ($i = 0; $i -lt 35; $i++) {
     Start-Sleep -Seconds 1
-    $msgJson = aws --endpoint-url=$LocalStackUrl --region us-east-1 sqs receive-message --queue-url $dlqUrl --max-number-of-messages 5 2>$null
+    $prevPref = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $msgJson = aws --endpoint-url=$LocalStackUrl --region us-east-1 sqs receive-message --queue-url $dlqUrl --max-number-of-messages 5 2>$null | Out-String
+    $ErrorActionPreference = $prevPref
     if ($msgJson -and $msgJson.Contains($poisonOrderId)) {
         $dlqFound = $true
         break

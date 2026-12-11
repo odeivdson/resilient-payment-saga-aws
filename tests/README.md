@@ -10,7 +10,7 @@ This directory holds cross-service integration and failure/retry scenario tests 
    ```
 2. Run the E2E verification script (requires PowerShell + AWS CLI):
    ```powershell
-   .\tests\e2e_smoke.ps1
+   powershell -ExecutionPolicy Bypass -File .\tests\e2e_smoke.ps1
    ```
 3. Tear down:
    ```powershell
