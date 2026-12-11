@@ -1,8 +1,12 @@
 # resilient-payment-saga-aws
 
 ![Status](https://img.shields.io/badge/Status-Ready-brightgreen)
+[![CI](https://github.com/odeivdson/resilient-payment-saga-aws/actions/workflows/ci.yml/badge.svg)](https://github.com/odeivdson/resilient-payment-saga-aws/actions/workflows/ci.yml)
+![.NET](https://img.shields.io/badge/.NET-10.0-512BD4)
+![Go](https://img.shields.io/badge/Go-1.25-00ADD8)
 ![AWS](https://img.shields.io/badge/Cloud-AWS-orange)
 ![IaC](https://img.shields.io/badge/IaC-Terraform-purple)
+![License](https://img.shields.io/badge/License-MIT-blue)
 
 A resilient, event-driven payment & order processing workflow on AWS implementing the **Transactional Outbox Pattern**, **End-to-End Idempotency**, and **Dead-Letter Queues (DLQ)** — built with **.NET (Clean Architecture / DDD)**, **Go (Outbox Relay & Payment Worker)**, **PostgreSQL**, and **Terraform** to demonstrate production-grade distributed systems design and **AWS Solutions Architect – Associate (SAA-C03)** best practices.
 
