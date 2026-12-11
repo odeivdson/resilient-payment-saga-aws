@@ -22,6 +22,7 @@ In distributed payment systems, writing to a database and publishing to a messag
 | `POST` | `/api/v1/orders` | `Idempotency-Key` (required) | Creates an order (`202 Accepted`), replays cached response (`X-Idempotency-Replayed: true`), or rejects payload mismatch (`422 Unprocessable Entity`). |
 | `GET` | `/api/v1/orders/{id}` | — | Returns the current order state (`PENDING`, `PAID`, `FAILED`). |
 | `GET` | `/health` | — | Liveness/health probe. |
+| `GET` | `/swagger` | — | Interactive OpenAPI / Swagger UI (enabled in `Development` or when `ENABLE_SWAGGER=true`). |
 
 ## Prerequisites & Configuration
 

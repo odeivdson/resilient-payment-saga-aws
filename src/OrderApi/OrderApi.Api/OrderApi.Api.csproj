@@ -6,6 +6,10 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Swashbuckle.AspNetCore" Version="8.1.1" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="..\OrderApi.Application\OrderApi.Application.csproj" />
     <ProjectReference Include="..\OrderApi.Infrastructure\OrderApi.Infrastructure.csproj" />
   </ItemGroup>

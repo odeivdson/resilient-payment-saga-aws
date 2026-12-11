@@ -1,5 +1,6 @@
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.OpenApi.Models;
 using OrderApi.Application.Abstractions;
 using OrderApi.Application.Orders;
 using OrderApi.Domain.Exceptions;
@@ -14,9 +15,32 @@ var connectionString =
     ?? "Host=localhost;Port=5432;Database=payment_saga;Username=postgres;Password=postgres";
 
 builder.Services.AddProblemDetails();
+builder.Services.AddEndpointsApiExplorer();
+builder.Services.AddSwaggerGen(options =>
+{
+    options.SwaggerDoc("v1", new OpenApiInfo
+    {
+        Title = "Resilient Payment Saga - Order API",
+        Version = "v1",
+        Description = "Order initiation API implementing the Transactional Outbox Pattern and strict Idempotency-Key enforcement."
+    });
+});
 builder.Services.AddOrderInfrastructure(connectionString);
 
 var app = builder.Build();
+
+var enableSwagger = app.Environment.IsDevelopment() ||
+    string.Equals(Environment.GetEnvironmentVariable("ENABLE_SWAGGER"), "true", StringComparison.OrdinalIgnoreCase);
+
+if (enableSwagger)
+{
+    app.UseSwagger();
+    app.UseSwaggerUI(options =>
+    {
+        options.SwaggerEndpoint("/swagger/v1/swagger.json", "Order API v1");
+        options.RoutePrefix = "swagger";
+    });
+}
 
 app.UseExceptionHandler(exceptionApp =>
 {
@@ -60,17 +84,23 @@ using (var scope = app.Services.CreateScope())
     await initializer.InitializeAsync();
 }
 
-app.MapGet("/health", () => Results.Ok(new { status = "healthy", service = "order-api" }));
+app.MapGet("/health", () => Results.Ok(new HealthResponse("healthy", "order-api")))
+    .WithName("GetHealth")
+    .WithTags("Health")
+    .WithSummary("Liveness probe")
+    .WithDescription("Returns the health status of the Order API.")
+    .Produces<HealthResponse>(StatusCodes.Status200OK);
 
 app.MapPost("/api/v1/orders", async (
     HttpContext httpContext,
+    [FromHeader(Name = "Idempotency-Key")] string? idempotencyKey,
+    [FromHeader(Name = "X-Correlation-Id")] string? correlationIdHeader,
     [FromBody] CreateOrderRequest request,
     CreateOrderHandler handler,
     ILogger<Program> logger,
     CancellationToken cancellationToken) =>
 {
-    if (!httpContext.Request.Headers.TryGetValue("Idempotency-Key", out var idempotencyKeyValues) ||
-        string.IsNullOrWhiteSpace(idempotencyKeyValues.ToString()))
+    if (string.IsNullOrWhiteSpace(idempotencyKey))
     {
         return Results.Problem(
             title: "Missing Idempotency-Key",
@@ -84,8 +114,8 @@ app.MapPost("/api/v1/orders", async (
     }
 
     Guid? correlationId = null;
-    if (httpContext.Request.Headers.TryGetValue("X-Correlation-Id", out var correlationHeader) &&
-        Guid.TryParse(correlationHeader.ToString(), out var parsedCorrelationId))
+    if (!string.IsNullOrWhiteSpace(correlationIdHeader) &&
+        Guid.TryParse(correlationIdHeader, out var parsedCorrelationId))
     {
         correlationId = parsedCorrelationId;
     }
@@ -93,7 +123,7 @@ app.MapPost("/api/v1/orders", async (
     try
     {
         var command = new CreateOrderCommand(
-            IdempotencyKey: idempotencyKeyValues.ToString(),
+            IdempotencyKey: idempotencyKey,
             CustomerId: request.CustomerId,
             Amount: request.Amount,
             Currency: request.Currency,
@@ -121,7 +151,14 @@ app.MapPost("/api/v1/orders", async (
                 ["traceId"] = httpContext.TraceIdentifier
             });
     }
-});
+})
+.WithName("CreateOrder")
+.WithTags("Orders")
+.WithSummary("Create an order with idempotency and transactional outbox")
+.WithDescription("Atomically persists the order, idempotency key, and OrderCreated outbox event. Replays cached 202 responses on duplicate keys with matching payload, or returns 422 on payload mismatch.")
+.Produces<OrderAcceptedResponse>(StatusCodes.Status202Accepted)
+.ProducesProblem(StatusCodes.Status400BadRequest)
+.ProducesProblem(StatusCodes.Status422UnprocessableEntity);
 
 app.MapGet("/api/v1/orders/{id:guid}", async (
     Guid id,
@@ -130,8 +167,15 @@ app.MapGet("/api/v1/orders/{id:guid}", async (
 {
     var order = await orderStore.GetOrderByIdAsync(id, cancellationToken);
     return order is null ? Results.NotFound() : Results.Ok(order);
-});
+})
+.WithName("GetOrderById")
+.WithTags("Orders")
+.WithSummary("Get order by ID")
+.WithDescription("Retrieves the current state of an order (PENDING, PAID, or FAILED).")
+.Produces<OrderDto>(StatusCodes.Status200OK)
+.Produces(StatusCodes.Status404NotFound);
 
 app.Run();
 
 public sealed record CreateOrderRequest(Guid CustomerId, decimal Amount, string Currency);
+public sealed record HealthResponse(string Status, string Service);
