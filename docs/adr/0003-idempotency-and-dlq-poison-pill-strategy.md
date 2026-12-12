@@ -31,6 +31,11 @@ We will enforce **defense-in-depth idempotency** at both the API boundary and th
 - **Poison pills / max retries exceeded:** After `maxReceiveCount = 3`, SQS automatically moves the message to `payment-processing-dlq`.
 - **Observability:** CloudWatch Alarm (in Terraform) monitors `ApproximateNumberOfMessagesVisible > 0` on the DLQ so operators are alerted immediately.
 
+## Alternatives Considered
+
+- **Distributed lock in Redis only:** Rejected because Redis state is separate from PostgreSQL, reintroducing dual-write inconsistency if the DB commit fails after acquiring/writing the idempotency key.
+- **Infinite SQS retries without DLQ:** Rejected because poison-pill messages would continuously consume worker capacity and inflate compute/SQS costs.
+
 ## Consequences
 
 - **Positive:** Eliminates duplicate order creation and duplicate payment charges under network retries and at-least-once delivery; prevents poison pills from starving healthy messages.

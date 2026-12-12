@@ -56,7 +56,7 @@ sequenceDiagram
 
 ## Consequences
 
-- **Positive:** Guarantees **at-least-once** event publishing without 2PC; clean separation between .NET domain/API responsibilities and Go high-throughput relay/worker responsibilities.
+- **Positive:** Guarantees **at-least-once** event publishing without 2PC; clean separation between .NET domain/API responsibilities and Go high-throughput relay/worker responsibilities, keeping FinOps compute cost low (~20 MB RAM for the Go relay vs. operating Kafka Connect/Debezium).
 - **Negative:** Introduces polling load on PostgreSQL and small propagation latency (tunable via poll interval and batch size).
 - **Mitigations:**
   - Partial index on `outbox_messages (created_at) WHERE published_at IS NULL` keeps poll queries fast.

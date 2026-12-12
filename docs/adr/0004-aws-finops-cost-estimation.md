@@ -31,6 +31,11 @@ This ADR documents the estimated monthly AWS cost (`us-east-1`) for a **low-to-m
 3. **NAT Gateway Avoidance in Non-Prod:** A single NAT Gateway costs ~$32.40/month before traffic charges. In non-prod, workloads can use VPC Endpoints or controlled egress; in Prod, Multi-AZ NAT Gateways are justified for private subnet isolation.
 4. **Go for Relay & Worker:** Choosing Go for the always-on polling relay and queue worker keeps memory footprint under ~25 MB per container, avoiding JVM/.NET worker memory overhead when running multiple replicas.
 
+## Alternatives Considered
+
+- **Always-on Multi-AZ RDS + MSK + NAT Gateways in all environments:** Rejected for baseline/non-prod because fixed idle costs (~$220+/month) are disproportionate for low-to-medium traffic.
+- **AWS Lambda + DynamoDB only:** Viable for bursty serverless workloads, but PostgreSQL + Fargate Spot was chosen to demonstrate relational Transactional Outbox + Go worker patterns.
+
 ## Consequences
 
 - **Positive:** Clear, defensible cost model (~$34/mo baseline) suitable for portfolio demos and startup/scale-up budgets; explicit levers to scale up to Multi-AZ Prod.
