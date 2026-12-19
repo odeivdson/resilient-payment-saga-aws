@@ -1,6 +1,7 @@
 using System.Globalization;
 using OrderApi.Application.Abstractions;
 using OrderApi.Application.Orders;
+using OrderApi.Application.Security;
 using OrderApi.Domain.Entities;
 using OrderApi.Domain.Exceptions;
 
@@ -209,6 +210,40 @@ public sealed class CreateOrderHandlerTests
         Assert.DoesNotContain(rawKey, fp1);
     }
 
+    [Fact]
+    public async Task GetOrderByIdAsync_EnforcesCallerIdTenantIsolation()
+    {
+        var store = new InMemoryOrderStore();
+        var handler = new CreateOrderHandler(store);
+
+        await handler.HandleAsync(new CreateOrderCommand("iso-1", Guid.NewGuid(), 42m, "USD", CallerId: "tenant-a"));
+        var orderId = store.Orders[0].Id;
+
+        var ownerView = await store.GetOrderByIdAsync(orderId, "tenant-a");
+        var otherTenantView = await store.GetOrderByIdAsync(orderId, "tenant-b");
+
+        Assert.NotNull(ownerView);
+        Assert.Null(otherTenantView);
+    }
+
+    [Fact]
+    public void ApiKeyAuthenticator_ValidatesKeysWithCallerResolution()
+    {
+        var keys = ApiKeyAuthenticator.ParseApiKeys("tenant-a:secret-a,tenant-b:secret-b");
+
+        var (okMissing, _) = ApiKeyAuthenticator.Authenticate(authRequired: true, null, keys);
+        var (okWrong, _) = ApiKeyAuthenticator.Authenticate(authRequired: true, "wrong", keys);
+        var (okValid, caller) = ApiKeyAuthenticator.Authenticate(authRequired: true, "secret-b", keys);
+        var (okAnon, anonCaller) = ApiKeyAuthenticator.Authenticate(authRequired: false, null, keys);
+
+        Assert.False(okMissing);
+        Assert.False(okWrong);
+        Assert.True(okValid);
+        Assert.Equal("tenant-b", caller);
+        Assert.True(okAnon);
+        Assert.Equal("anonymous", anonCaller);
+    }
+
     private sealed class FixedTimeProvider(DateTimeOffset initial) : TimeProvider
     {
         private DateTimeOffset _now = initial;
@@ -256,9 +291,15 @@ public sealed class CreateOrderHandlerTests
                 idempotencyRecord.ResponseBody));
         }
 
-        public Task<OrderDto?> GetOrderByIdAsync(Guid orderId, CancellationToken cancellationToken = default)
+        public Task<OrderDto?> GetOrderByIdAsync(
+            Guid orderId,
+            string callerId = "anonymous",
+            CancellationToken cancellationToken = default)
         {
-            var order = Orders.FirstOrDefault(o => o.Id == orderId);
+            var normalizedCaller = string.IsNullOrWhiteSpace(callerId) ? "anonymous" : callerId.Trim();
+            var order = Orders.FirstOrDefault(o =>
+                o.Id == orderId &&
+                string.Equals(o.CallerId, normalizedCaller, StringComparison.Ordinal));
             if (order is null)
             {
                 return Task.FromResult<OrderDto?>(null);

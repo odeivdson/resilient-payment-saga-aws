@@ -168,3 +168,29 @@ func TestComputeBackoff_CapsAndAddsJitter(t *testing.T) {
 		t.Fatalf("expected backoff within [%v, %v], got %v", maxWait, maxWait+maxWait/4, w)
 	}
 }
+
+type permanentErrPublisher struct{}
+
+func (permanentErrPublisher) Publish(_ context.Context, _ OutboxRecord, _ string) error {
+	return errors.New("api error InvalidParameter: topic arn malformed")
+}
+
+func TestRunOnce_PermanentPublishErrorQuarantinesImmediately(t *testing.T) {
+	store := &fakeStore{
+		records: []OutboxRecord{
+			{ID: "outbox-perm", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"c-perm"}`)},
+		},
+	}
+	r := NewRelay(store, permanentErrPublisher{}, discardLogger(), 10)
+
+	_, err := r.RunOnce(context.Background())
+	if !errors.Is(err, ErrPublishFailed) {
+		t.Fatalf("expected ErrPublishFailed, got %v", err)
+	}
+	if len(store.quarantinedIDs) != 1 || store.quarantinedIDs[0] != "outbox-perm" {
+		t.Fatalf("expected immediate quarantine on permanent error, got quarantined=%v failed=%v", store.quarantinedIDs, store.failedIDs)
+	}
+	if len(store.failedIDs) != 0 {
+		t.Fatalf("did not expect retryable MarkFailed on permanent error, got %v", store.failedIDs)
+	}
+}

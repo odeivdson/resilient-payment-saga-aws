@@ -62,6 +62,12 @@ services:
       AWS_USE_STATIC_TEST_CREDS: "true"
       POLL_INTERVAL_MS: "500"
       BATCH_SIZE: "20"
+      HEALTH_PORT: "8081"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8081/readyz >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     depends_on:
       postgres:
         condition: service_healthy
@@ -81,6 +87,12 @@ services:
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://localstack:4566
       AWS_USE_STATIC_TEST_CREDS: "true"
+      HEALTH_PORT: "8082"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8082/readyz >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
     depends_on:
       postgres:
         condition: service_healthy

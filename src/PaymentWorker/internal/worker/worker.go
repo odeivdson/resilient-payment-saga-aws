@@ -50,9 +50,18 @@ type QueueClient interface {
 	ChangeMessageVisibility(ctx context.Context, receiptHandle string, timeoutSeconds int32) error
 }
 
+type ClaimOutcome int
+
+const (
+	ClaimAcquired ClaimOutcome = iota
+	ClaimAlreadyFinalized
+	ClaimInProgress
+)
+
 type PaymentStore interface {
-	IsMessageProcessed(ctx context.Context, messageID string) (bool, error)
-	CompleteOrderIdempotently(ctx context.Context, messageID string, orderID string, status string) (alreadyProcessed bool, err error)
+	TryClaimMessage(ctx context.Context, messageID string, orderID string) (ClaimOutcome, error)
+	FinalizeOrder(ctx context.Context, messageID string, orderID string, status string) error
+	ReleaseClaim(ctx context.Context, messageID string) error
 }
 
 type PaymentGateway interface {
@@ -197,13 +206,14 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 		return fmt.Errorf("decode payload: %w", err)
 	}
 
-	// Check idempotency BEFORE calling the external payment gateway to prevent double-charging
-	// when a previous attempt committed to PostgreSQL but failed to delete the SQS message.
-	alreadyDone, err := w.store.IsMessageProcessed(ctx, event.EventID)
+	// Atomically claim the message BEFORE calling the external payment gateway to prevent
+	// both sequential AND concurrent double-charges across goroutines/replicas.
+	claim, err := w.store.TryClaimMessage(ctx, event.EventID, event.OrderID)
 	if err != nil {
-		return fmt.Errorf("check idempotency eventId=%s: %w", event.EventID, err)
+		return fmt.Errorf("claim idempotency eventId=%s: %w", event.EventID, err)
 	}
-	if alreadyDone {
+	switch claim {
+	case ClaimAlreadyFinalized:
 		if err := w.queue.DeleteMessage(ctx, msg.ReceiptHandle); err != nil {
 			return fmt.Errorf("delete duplicate sqs message=%s: %w", msg.MessageID, err)
 		}
@@ -214,24 +224,33 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 			"correlationId", event.CorrelationID,
 		)
 		return nil
+	case ClaimInProgress:
+		return fmt.Errorf("message eventId=%s already being processed concurrently", event.EventID)
 	}
 
 	if err := w.gateway.Charge(ctx, event); err != nil {
 		if errors.Is(err, ErrPoisonPill) {
 			// Record FAILED order state idempotently while keeping the SQS message so it routes to DLQ.
-			if _, dbErr := w.store.CompleteOrderIdempotently(ctx, event.EventID, event.OrderID, "FAILED"); dbErr != nil {
+			if dbErr := w.store.FinalizeOrder(ctx, event.EventID, event.OrderID, "FAILED"); dbErr != nil {
 				w.logger.Error("failed to persist FAILED order state on poison pill",
 					"eventId", event.EventID,
 					"orderId", event.OrderID,
 					"error", dbErr,
 				)
 			}
+		} else {
+			// Release PROCESSING claim on transient failure so SQS retries can re-claim it.
+			if relErr := w.store.ReleaseClaim(ctx, event.EventID); relErr != nil {
+				w.logger.Warn("failed to release processing claim after transient error",
+					"eventId", event.EventID,
+					"error", relErr,
+				)
+			}
 		}
 		return fmt.Errorf("charge order=%s correlationId=%s: %w", event.OrderID, event.CorrelationID, err)
 	}
 
-	alreadyProcessed, err := w.store.CompleteOrderIdempotently(ctx, event.EventID, event.OrderID, "PAID")
-	if err != nil {
+	if err := w.store.FinalizeOrder(ctx, event.EventID, event.OrderID, "PAID"); err != nil {
 		return fmt.Errorf("persist payment state order=%s: %w", event.OrderID, err)
 	}
 
@@ -239,23 +258,14 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 		return fmt.Errorf("delete sqs message=%s: %w", msg.MessageID, err)
 	}
 
-	if alreadyProcessed {
-		w.logger.Info("duplicate message skipped idempotently",
-			"messageId", msg.MessageID,
-			"eventId", event.EventID,
-			"orderId", event.OrderID,
-			"correlationId", event.CorrelationID,
-		)
-	} else {
-		w.logger.Info("payment processed and order marked PAID",
-			"messageId", msg.MessageID,
-			"eventId", event.EventID,
-			"orderId", event.OrderID,
-			"correlationId", event.CorrelationID,
-			"amountCents", event.AmountCents,
-			"currency", event.Currency,
-		)
-	}
+	w.logger.Info("payment processed and order marked PAID",
+		"messageId", msg.MessageID,
+		"eventId", event.EventID,
+		"orderId", event.OrderID,
+		"correlationId", event.CorrelationID,
+		"amountCents", event.AmountCents,
+		"currency", event.Currency,
+	)
 
 	return nil
 }

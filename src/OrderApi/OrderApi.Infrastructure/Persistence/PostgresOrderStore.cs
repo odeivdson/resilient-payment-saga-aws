@@ -29,8 +29,8 @@ public sealed class PostgresOrderStore : IOrderStore
             RETURNING caller_id, key
         ),
         ins_order AS (
-            INSERT INTO orders (id, customer_id, amount, currency, status, created_at, updated_at)
-            SELECT @order_id, @customer_id, @amount, @currency, @status, @created_at, @updated_at
+            INSERT INTO orders (id, customer_id, caller_id, amount, currency, status, created_at, updated_at)
+            SELECT @order_id, @customer_id, @caller_id, @amount, @currency, @status, @created_at, @updated_at
             WHERE EXISTS (SELECT 1 FROM ins_idemp)
         ),
         ins_outbox AS (
@@ -116,16 +116,21 @@ public sealed class PostgresOrderStore : IOrderStore
         return new StoreCreateResult(StoreCreateOutcome.Replayed, existingStatus, existingBody);
     }
 
-    public async Task<OrderDto?> GetOrderByIdAsync(Guid orderId, CancellationToken cancellationToken = default)
+    public async Task<OrderDto?> GetOrderByIdAsync(
+        Guid orderId,
+        string callerId = "anonymous",
+        CancellationToken cancellationToken = default)
     {
         const string sql = """
             SELECT id, customer_id, amount, currency, status, created_at, updated_at
             FROM orders
-            WHERE id = @id;
+            WHERE id = @id
+              AND caller_id = @caller_id;
             """;
 
         await using var cmd = _dataSource.CreateCommand(sql);
         cmd.Parameters.AddWithValue("id", orderId);
+        cmd.Parameters.AddWithValue("caller_id", string.IsNullOrWhiteSpace(callerId) ? "anonymous" : callerId.Trim());
 
         await using var reader = await cmd.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))

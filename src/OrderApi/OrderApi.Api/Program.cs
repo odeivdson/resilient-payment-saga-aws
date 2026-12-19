@@ -1,11 +1,10 @@
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.AspNetCore.Diagnostics;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.OpenApi.Models;
 using Npgsql;
 using OrderApi.Application.Abstractions;
 using OrderApi.Application.Orders;
+using OrderApi.Application.Security;
 using OrderApi.Domain.Exceptions;
 using OrderApi.Infrastructure;
 using OrderApi.Infrastructure.Persistence;
@@ -32,7 +31,7 @@ var authRequired = string.IsNullOrWhiteSpace(authRequiredEnv)
     ? !builder.Environment.IsDevelopment()
     : string.Equals(authRequiredEnv, "true", StringComparison.OrdinalIgnoreCase);
 
-var configuredApiKeys = ParseApiKeys(Environment.GetEnvironmentVariable("API_KEYS"));
+var configuredApiKeys = ApiKeyAuthenticator.ParseApiKeys(Environment.GetEnvironmentVariable("API_KEYS"));
 if (authRequired && configuredApiKeys.Count == 0)
 {
     throw new InvalidOperationException(
@@ -155,7 +154,7 @@ app.MapPost("/api/v1/orders", async (
     ILogger<Program> logger,
     CancellationToken cancellationToken) =>
 {
-    var (isAuthorized, callerId) = AuthenticateCaller(authRequired, apiKeyHeader, configuredApiKeys);
+    var (isAuthorized, callerId) = ApiKeyAuthenticator.Authenticate(authRequired, apiKeyHeader, configuredApiKeys);
     if (!isAuthorized)
     {
         return Results.Problem(
@@ -259,7 +258,7 @@ app.MapGet("/api/v1/orders/{id:guid}", async (
     IOrderStore orderStore,
     CancellationToken cancellationToken) =>
 {
-    var (isAuthorized, _) = AuthenticateCaller(authRequired, apiKeyHeader, configuredApiKeys);
+    var (isAuthorized, callerId) = ApiKeyAuthenticator.Authenticate(authRequired, apiKeyHeader, configuredApiKeys);
     if (!isAuthorized)
     {
         return Results.Problem(
@@ -273,7 +272,7 @@ app.MapGet("/api/v1/orders/{id:guid}", async (
             });
     }
 
-    var order = await orderStore.GetOrderByIdAsync(id, cancellationToken);
+    var order = await orderStore.GetOrderByIdAsync(id, callerId, cancellationToken);
     return order is null ? Results.NotFound() : Results.Ok(order);
 })
 .WithName("GetOrderById")
@@ -285,59 +284,6 @@ app.MapGet("/api/v1/orders/{id:guid}", async (
 .Produces(StatusCodes.Status404NotFound);
 
 app.Run();
-
-static Dictionary<string, byte[]> ParseApiKeys(string? raw)
-{
-    var map = new Dictionary<string, byte[]>(StringComparer.Ordinal);
-    if (string.IsNullOrWhiteSpace(raw))
-    {
-        return map;
-    }
-
-    foreach (var entry in raw.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
-    {
-        var sep = entry.IndexOf(':');
-        if (sep <= 0 || sep >= entry.Length - 1)
-        {
-            continue;
-        }
-        var caller = entry[..sep].Trim();
-        var secret = entry[(sep + 1)..].Trim();
-        if (caller.Length > 0 && secret.Length > 0)
-        {
-            map[caller] = Encoding.UTF8.GetBytes(secret);
-        }
-    }
-
-    return map;
-}
-
-static (bool IsAuthorized, string CallerId) AuthenticateCaller(
-    bool authRequired,
-    string? providedApiKey,
-    Dictionary<string, byte[]> configuredKeys)
-{
-    if (!authRequired && string.IsNullOrWhiteSpace(providedApiKey))
-    {
-        return (true, "anonymous");
-    }
-
-    if (string.IsNullOrWhiteSpace(providedApiKey))
-    {
-        return (false, string.Empty);
-    }
-
-    var providedBytes = Encoding.UTF8.GetBytes(providedApiKey.Trim());
-    foreach (var (caller, expectedBytes) in configuredKeys)
-    {
-        if (CryptographicOperations.FixedTimeEquals(providedBytes, expectedBytes))
-        {
-            return (true, caller);
-        }
-    }
-
-    return (false, string.Empty);
-}
 
 public sealed record CreateOrderRequest(Guid CustomerId, decimal Amount, string Currency);
 public sealed record HealthResponse(string Status, string Service);

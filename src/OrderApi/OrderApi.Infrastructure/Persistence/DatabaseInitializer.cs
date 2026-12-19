@@ -13,12 +13,19 @@ public sealed class DatabaseInitializer
         CREATE TABLE IF NOT EXISTS orders (
             id          UUID PRIMARY KEY,
             customer_id UUID NOT NULL,
+            caller_id   VARCHAR(128) NOT NULL DEFAULT 'anonymous',
             amount      NUMERIC(18, 2) NOT NULL,
             currency    VARCHAR(3) NOT NULL,
             status      VARCHAR(32) NOT NULL,
             created_at  TIMESTAMPTZ NOT NULL,
             updated_at  TIMESTAMPTZ NOT NULL
         );
+
+        ALTER TABLE orders
+            ADD COLUMN IF NOT EXISTS caller_id VARCHAR(128) NOT NULL DEFAULT 'anonymous';
+
+        CREATE INDEX IF NOT EXISTS idx_orders_caller_id
+            ON orders (caller_id);
 
         CREATE TABLE IF NOT EXISTS idempotency_keys (
             caller_id       VARCHAR(128) NOT NULL DEFAULT 'anonymous',
@@ -30,6 +37,9 @@ public sealed class DatabaseInitializer
             expires_at      TIMESTAMPTZ NOT NULL,
             PRIMARY KEY (caller_id, key)
         );
+
+        ALTER TABLE idempotency_keys
+            ADD COLUMN IF NOT EXISTS caller_id VARCHAR(128) NOT NULL DEFAULT 'anonymous';
 
         CREATE INDEX IF NOT EXISTS idx_idempotency_expires_at
             ON idempotency_keys (expires_at);
@@ -47,6 +57,12 @@ public sealed class DatabaseInitializer
             created_at     TIMESTAMPTZ NOT NULL,
             published_at   TIMESTAMPTZ NULL
         );
+
+        ALTER TABLE outbox_messages
+            ADD COLUMN IF NOT EXISTS status VARCHAR(32) NOT NULL DEFAULT 'PENDING',
+            ADD COLUMN IF NOT EXISTS attempts INTEGER NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ NULL,
+            ADD COLUMN IF NOT EXISTS last_error TEXT NULL;
 
         CREATE INDEX IF NOT EXISTS idx_outbox_unpublished
             ON outbox_messages (created_at)

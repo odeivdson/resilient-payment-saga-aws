@@ -13,6 +13,7 @@ public sealed class Order
 
     public Guid Id { get; }
     public Guid CustomerId { get; }
+    public string CallerId { get; }
     public decimal Amount { get; }
     public string Currency { get; }
     public OrderStatus Status { get; }
@@ -26,10 +27,12 @@ public sealed class Order
         string currency,
         OrderStatus status,
         DateTimeOffset createdAt,
-        DateTimeOffset updatedAt)
+        DateTimeOffset updatedAt,
+        string callerId = "anonymous")
     {
         Id = id;
         CustomerId = customerId;
+        CallerId = string.IsNullOrWhiteSpace(callerId) ? "anonymous" : callerId.Trim();
         Amount = amount;
         Currency = currency;
         Status = status;
@@ -37,7 +40,7 @@ public sealed class Order
         UpdatedAt = updatedAt;
     }
 
-    public static Order Create(Guid customerId, decimal amount, string currency, DateTimeOffset utcNow)
+    public static Order Create(Guid customerId, decimal amount, string currency, DateTimeOffset utcNow, string callerId = "anonymous")
     {
         if (customerId == Guid.Empty)
         {
@@ -77,6 +80,7 @@ public sealed class Order
             currency: normalizedCurrency,
             status: OrderStatus.Pending,
             createdAt: utcNow,
-            updatedAt: utcNow);
+            updatedAt: utcNow,
+            callerId: callerId);
     }
 }

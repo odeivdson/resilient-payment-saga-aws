@@ -46,23 +46,34 @@ func newFakePaymentStore() *fakePaymentStore {
 	return &fakePaymentStore{processed: make(map[string]string)}
 }
 
-func (s *fakePaymentStore) IsMessageProcessed(_ context.Context, messageID string) (bool, error) {
+func (s *fakePaymentStore) TryClaimMessage(_ context.Context, messageID, orderID string) (ClaimOutcome, error) {
 	if s.err != nil {
-		return false, s.err
+		return ClaimInProgress, s.err
 	}
-	_, exists := s.processed[messageID]
-	return exists, nil
+	if val, exists := s.processed[messageID]; exists {
+		if val == orderID+":PROCESSING" {
+			return ClaimInProgress, nil
+		}
+		return ClaimAlreadyFinalized, nil
+	}
+	s.processed[messageID] = orderID + ":PROCESSING"
+	return ClaimAcquired, nil
 }
 
-func (s *fakePaymentStore) CompleteOrderIdempotently(_ context.Context, messageID, orderID, status string) (bool, error) {
+func (s *fakePaymentStore) FinalizeOrder(_ context.Context, messageID, orderID, status string) error {
 	if s.err != nil {
-		return false, s.err
-	}
-	if _, exists := s.processed[messageID]; exists {
-		return true, nil
+		return s.err
 	}
 	s.processed[messageID] = orderID + ":" + status
-	return false, nil
+	return nil
+}
+
+func (s *fakePaymentStore) ReleaseClaim(_ context.Context, messageID string) error {
+	if s.err != nil {
+		return s.err
+	}
+	delete(s.processed, messageID)
+	return nil
 }
 
 type spyGateway struct {
@@ -126,6 +137,30 @@ func TestProcessMessage_DuplicateEventSkipsChargeAndDeletesMessage(t *testing.T)
 	}
 	if len(queue.deletedHandles) != 1 || queue.deletedHandles[0] != "rh-dup" {
 		t.Fatalf("expected duplicate message to be deleted from SQS, got %v", queue.deletedHandles)
+	}
+}
+
+func TestProcessMessage_ConcurrentClaimInProgressSkipsChargeAndKeepsInQueue(t *testing.T) {
+	queue := &fakeQueue{}
+	store := newFakePaymentStore()
+	store.processed[testEventID] = testOrderID + ":PROCESSING"
+	gw := &spyGateway{inner: NewSimulatedGateway()}
+	w := NewWorker(queue, store, gw, discardLogger())
+
+	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":42.00,"currency":"USD"}`
+	err := w.ProcessMessage(context.Background(), QueueMessage{
+		MessageID:     "sqs-inflight",
+		ReceiptHandle: "rh-inflight",
+		Body:          body,
+	})
+	if err == nil {
+		t.Fatalf("expected error while message is already PROCESSING")
+	}
+	if gw.calls != 0 {
+		t.Fatalf("expected 0 gateway calls when claim is already held, got %d", gw.calls)
+	}
+	if len(queue.deletedHandles) != 0 {
+		t.Fatalf("in-flight message must NOT be deleted")
 	}
 }
 

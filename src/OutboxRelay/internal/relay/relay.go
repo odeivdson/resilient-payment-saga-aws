@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"strings"
 	"time"
 )
 
@@ -130,7 +131,10 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 	for _, rec := range records {
 		correlationID, valErr := validateAndExtractCorrelationID(rec)
 		if valErr != nil {
-			if qErr := r.store.Quarantine(cleanupContext(ctx), rec.ID, valErr.Error()); qErr != nil {
+			qCtx, qCancel := cleanupContext(ctx)
+			qErr := r.store.Quarantine(qCtx, rec.ID, valErr.Error())
+			qCancel()
+			if qErr != nil {
 				r.logger.Error("failed to quarantine invalid outbox record",
 					"outboxId", rec.ID,
 					"error", qErr,
@@ -153,11 +157,32 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 		cancel()
 
 		if pubErr != nil {
-			if mErr := r.store.MarkFailed(cleanupContext(ctx), rec.ID, pubErr.Error(), r.maxAttempts); mErr != nil {
-				r.logger.Error("failed to record outbox publish failure",
-					"outboxId", rec.ID,
-					"error", mErr,
-				)
+			if isPermanentPublishError(pubErr) {
+				qCtx, qCancel := cleanupContext(ctx)
+				qErr := r.store.Quarantine(qCtx, rec.ID, pubErr.Error())
+				qCancel()
+				if qErr != nil {
+					r.logger.Error("failed to quarantine permanent publish error",
+						"outboxId", rec.ID,
+						"error", qErr,
+					)
+				} else {
+					r.logger.Warn("outbox record quarantined due to permanent publish error",
+						"outboxId", rec.ID,
+						"errorCode", "sns_permanent_error",
+						"error", pubErr,
+					)
+				}
+			} else {
+				mCtx, mCancel := cleanupContext(ctx)
+				mErr := r.store.MarkFailed(mCtx, rec.ID, pubErr.Error(), r.maxAttempts)
+				mCancel()
+				if mErr != nil {
+					r.logger.Error("failed to record outbox publish failure",
+						"outboxId", rec.ID,
+						"error", mErr,
+					)
+				}
 			}
 			if firstErr == nil {
 				firstErr = fmt.Errorf("%w: outboxId=%s: %v", ErrPublishFailed, rec.ID, pubErr)
@@ -175,7 +200,10 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 	}
 
 	if len(publishedIDs) > 0 {
-		if err := r.store.MarkPublished(cleanupContext(ctx), publishedIDs); err != nil {
+		mCtx, mCancel := cleanupContext(ctx)
+		err := r.store.MarkPublished(mCtx, publishedIDs)
+		mCancel()
+		if err != nil {
 			r.logger.Error("failed to mark published outbox records; duplicate delivery possible",
 				"outboxIds", publishedIDs,
 				"errorCode", "outbox_mark_published_failed",
@@ -188,16 +216,23 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 	return len(publishedIDs), firstErr
 }
 
-func cleanupContext(parent context.Context) context.Context {
+func cleanupContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if parent.Err() != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		go func() {
-			<-ctx.Done()
-			cancel()
-		}()
-		return ctx
+		return context.WithTimeout(context.Background(), 5*time.Second)
 	}
-	return parent
+	return parent, func() {}
+}
+
+func isPermanentPublishError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "InvalidParameter") ||
+		strings.Contains(msg, "NotFound") ||
+		strings.Contains(msg, "AuthorizationError") ||
+		strings.Contains(msg, "AccessDenied") ||
+		strings.Contains(msg, "KMSDisabled")
 }
 
 func computeBackoff(base time.Duration, attempt int, maxWait time.Duration) time.Duration {

@@ -5,12 +5,16 @@
 CREATE TABLE IF NOT EXISTS orders (
     id          UUID PRIMARY KEY,
     customer_id UUID NOT NULL,
+    caller_id   VARCHAR(128) NOT NULL DEFAULT 'anonymous',
     amount      NUMERIC(18, 2) NOT NULL,
     currency    VARCHAR(3) NOT NULL,
     status      VARCHAR(32) NOT NULL,
     created_at  TIMESTAMPTZ NOT NULL,
     updated_at  TIMESTAMPTZ NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_orders_caller_id
+    ON orders (caller_id);
 
 CREATE TABLE IF NOT EXISTS idempotency_keys (
     caller_id       VARCHAR(128) NOT NULL DEFAULT 'anonymous',

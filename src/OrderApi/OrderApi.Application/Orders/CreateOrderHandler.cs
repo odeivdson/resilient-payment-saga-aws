@@ -47,8 +47,9 @@ public sealed partial class CreateOrderHandler
         }
 
         var now = _timeProvider.GetUtcNow();
+        var callerId = string.IsNullOrWhiteSpace(command.CallerId) ? "anonymous" : command.CallerId.Trim();
         var correlationId = command.CorrelationId is { } cid && cid != Guid.Empty ? cid : Guid.NewGuid();
-        var order = Order.Create(command.CustomerId, command.Amount, command.Currency, now);
+        var order = Order.Create(command.CustomerId, command.Amount, command.Currency, now, callerId);
         var outboxMessage = OutboxMessage.CreateOrderCreated(order, correlationId, now);
 
         var requestHash = ComputeRequestHash(command.CustomerId, order.Amount, order.Currency);
@@ -62,7 +63,6 @@ public sealed partial class CreateOrderHandler
                 CreatedAt: order.CreatedAt),
             ApplicationJsonContext.Default.OrderAcceptedResponse);
 
-        var callerId = string.IsNullOrWhiteSpace(command.CallerId) ? "anonymous" : command.CallerId.Trim();
         var keyFingerprint = ComputeKeyFingerprint(trimmedKey);
         var idempotencyRecord = new IdempotencyRecord(
             key: trimmedKey,

@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
@@ -48,6 +50,7 @@ func main() {
 	endpointURL := os.Getenv("AWS_ENDPOINT_URL")
 	useStaticTestCreds := strings.EqualFold(os.Getenv("AWS_USE_STATIC_TEST_CREDS"), "true")
 	concurrency := envIntOrDefault("WORKER_CONCURRENCY", 4)
+	healthPort := envOrDefault("HEALTH_PORT", "8082")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -63,6 +66,13 @@ func main() {
 		logger.Error("failed to ping PostgreSQL on startup", "errorCode", "db_connection_failed", "error", err)
 		os.Exit(1)
 	}
+
+	healthSrv := startHealthServer(":"+healthPort, pool, logger)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = healthSrv.Shutdown(shutdownCtx)
+	}()
 
 	awsCfg, err := loadAWSConfig(ctx, region, useStaticTestCreds)
 	if err != nil {
@@ -84,8 +94,39 @@ func main() {
 		concurrency,
 	)
 
-	logger.Info("payment worker started", "queueUrl", queueURL, "concurrency", concurrency)
+	logger.Info("payment worker started", "queueUrl", queueURL, "concurrency", concurrency, "healthPort", healthPort)
 	w.RunLoop(ctx)
+}
+
+func startHealthServer(addr string, pool *pgxpool.Pool, logger *slog.Logger) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"healthy","service":"payment-worker"}`))
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := pool.Ping(pingCtx); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"unready","errorCode":"db_unavailable"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ready","service":"payment-worker"}`))
+	})
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Warn("health server stopped unexpectedly", "error", err)
+		}
+	}()
+	return srv
 }
 
 func loadAWSConfig(ctx context.Context, region string, useStaticTestCreds bool) (aws.Config, error) {

@@ -27,5 +27,6 @@ public interface IOrderStore
 
     Task<Orders.OrderDto?> GetOrderByIdAsync(
         Guid orderId,
+        string callerId = "anonymous",
         CancellationToken cancellationToken = default);
 }
