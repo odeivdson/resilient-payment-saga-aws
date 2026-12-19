@@ -6,33 +6,41 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   dotnet-order-api:
-    name: .NET OrderApi (Build & Test)
+    name: .NET OrderApi (Build, Test & Audit)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: "10.0.x"
-      - run: dotnet test src/OrderApi/OrderApi.slnx --configuration Release
+      - run: dotnet build src/OrderApi/OrderApi.slnx --configuration Release
+      - run: dotnet test src/OrderApi/OrderApi.slnx --configuration Release --no-build
+      - name: Check vulnerable NuGet packages
+        run: dotnet list src/OrderApi/OrderApi.slnx package --vulnerable --include-transitive
 
   go-workers:
-    name: Go OutboxRelay & PaymentWorker (Test & Build)
+    name: Go OutboxRelay & PaymentWorker (Vet, Test & Build)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
           go-version: "1.25"
-      - name: Test & build OutboxRelay
+      - name: Vet, test & build OutboxRelay
         working-directory: src/OutboxRelay
         run: |
+          go vet ./...
           go test -race -v ./...
           go build ./...
-      - name: Test & build PaymentWorker
+      - name: Vet, test & build PaymentWorker
         working-directory: src/PaymentWorker
         run: |
+          go vet ./...
           go test -race -v ./...
           go build ./...
 
@@ -50,11 +58,18 @@ jobs:
           terraform fmt -check -recursive
           terraform init -backend=false
           terraform validate
-      - name: Run Trivy IaC misconfiguration scan
+      - name: Run Trivy IaC & Dockerfile misconfiguration scan
         uses: aquasecurity/trivy-action@0.28.0
         with:
           scan-type: "config"
-          scan-ref: "infra/terraform"
+          scan-ref: "."
+          severity: "HIGH,CRITICAL"
+          exit-code: "1"
+      - name: Run Trivy filesystem vulnerability scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: "fs"
+          scan-ref: "."
           severity: "HIGH,CRITICAL"
           exit-code: "1"
 
@@ -63,6 +78,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # TODO: Pin to a verified 40-char commit SHA once selected for immutable supply chain.
       - uses: odeivdson/ai-adr-reviewer@main
         with:
           adr_glob: "docs/adr/000*.md"
