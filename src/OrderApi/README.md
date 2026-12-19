@@ -1,6 +1,6 @@
-# OrderApi (.NET 10)
+# OrderApi (.NET 10 Minimal API)
 
-The **Order & Payment Initiation API** for `resilient-payment-saga-aws`. It serves as the synchronous entry point of the saga, responsible for accepting order requests, enforcing API-level idempotency, and atomically persisting both domain state and outbox events.
+The **Order & Payment Initiation API** for `resilient-payment-saga-aws`, implemented using **ASP.NET Core Minimal APIs** (defined in [`OrderApi.Api/Program.cs`](OrderApi.Api/Program.cs), without MVC Controllers). It serves as the synchronous entry point of the saga, responsible for accepting order requests, enforcing API-level idempotency, and atomically persisting both domain state and outbox events.
 
 ## Why It Exists
 
@@ -12,7 +12,7 @@ In distributed payment systems, writing to a database and publishing to a messag
   - `OrderApi.Domain`: `Order` aggregate root, `OutboxMessage`, `IdempotencyRecord`, `OrderStatus`, and `DomainException` invariants.
   - `OrderApi.Application`: `CreateOrderHandler` use case, canonical SHA-256 request hashing, idempotency replay/conflict logic, and `IOrderStore` port.
   - `OrderApi.Infrastructure`: `PostgresOrderStore` (explicit `Npgsql` transactions with `INSERT ... ON CONFLICT DO NOTHING RETURNING`) and idempotent `DatabaseInitializer`.
-  - `OrderApi.Api`: Minimal API HTTP endpoints, `Idempotency-Key` header enforcement, and `X-Idempotency-Replayed` observability header.
+  - `OrderApi.Api`: **ASP.NET Core Minimal API** entrypoint (`Program.cs`) — intentionally uses Minimal APIs instead of MVC Controllers for low-overhead HTTP routing, `Idempotency-Key` header enforcement, `BadHttpRequestException` handling, and `X-Idempotency-Replayed` observability headers.
   - `OrderApi.UnitTests`: Co-located xUnit tests covering domain invariants, outbox creation, idempotent replay, and payload conflict detection.
 
 ## Endpoints

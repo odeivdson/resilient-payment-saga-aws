@@ -62,7 +62,7 @@ flowchart LR
 │   ├── sql/               # PostgreSQL initial schema & partial outbox index
 │   └── terraform/         # AWS infrastructure modules (SNS, SQS/DLQ, KMS, IAM, RDS)
 ├── src/
-│   ├── OrderApi/          # .NET 10 API (DDD / Clean Architecture + Swagger + xUnit)
+│   ├── OrderApi/          # .NET 10 Minimal API (DDD / Clean Architecture + Swagger + xUnit)
 │   ├── OutboxRelay/       # Go Outbox Relay (PostgreSQL -> SNS + unit tests)
 │   └── PaymentWorker/     # Go Payment Consumer (SQS + Idempotency + DLQ + unit tests)
 ├── tests/                 # End-to-end integration & DLQ verification scripts
