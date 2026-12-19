@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS processed_messages (
     message_id   VARCHAR(128) PRIMARY KEY,
     order_id     UUID NOT NULL,
     status       VARCHAR(32) NOT NULL,
+    locked_until TIMESTAMPTZ NULL,
     processed_at TIMESTAMPTZ NOT NULL
 );
 

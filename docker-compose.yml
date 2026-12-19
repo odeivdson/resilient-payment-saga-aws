@@ -26,8 +26,9 @@ services:
       - "127.0.0.1:4566:4566"
     volumes:
       - ./infra/localstack/init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh:ro
+    restart: unless-stopped
     healthcheck:
-      test: ["CMD-SHELL", "awslocal sqs get-queue-url --queue-name payment-processing-queue >/dev/null 2>&1"]
+      test: ["CMD-SHELL", "awslocal sqs get-queue-url --queue-name payment-processing-queue >/dev/null 2>&1 && awslocal sns list-subscriptions --query 'Subscriptions[?Protocol==`sqs`]' --output text | grep -q payment-processing-queue"]
       interval: 5s
       timeout: 5s
       retries: 15
@@ -37,6 +38,7 @@ services:
       context: .
       dockerfile: src/OrderApi/OrderApi.Api/Dockerfile
     container_name: payment-saga-order-api
+    restart: unless-stopped
     environment:
       ASPNETCORE_ENVIRONMENT: Development
       ENABLE_SWAGGER: "true"
@@ -53,6 +55,7 @@ services:
       context: .
       dockerfile: src/OutboxRelay/Dockerfile
     container_name: payment-saga-outbox-relay
+    restart: unless-stopped
     environment:
       APP_ENV: local
       POSTGRES_DSN: postgres://postgres:postgres@postgres:5432/payment_saga?sslmode=disable
@@ -79,6 +82,7 @@ services:
       context: .
       dockerfile: src/PaymentWorker/Dockerfile
     container_name: payment-saga-payment-worker
+    restart: unless-stopped
     environment:
       APP_ENV: local
       USE_SIMULATED_GATEWAY: "true"

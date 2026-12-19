@@ -28,6 +28,9 @@ CREATE INDEX IF NOT EXISTS idx_outbox_published_at
     ON outbox_messages (published_at)
     WHERE published_at IS NOT NULL;
 
+ALTER TABLE processed_messages
+    ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ NULL;
+
 CREATE INDEX IF NOT EXISTS idx_processed_order_id
     ON processed_messages (order_id);
 
