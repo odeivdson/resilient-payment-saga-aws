@@ -7,7 +7,7 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: postgres
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
       - ./infra/sql/001_init.sql:/docker-entrypoint-initdb.d/001_init.sql:ro
     healthcheck:
@@ -23,7 +23,7 @@ services:
       SERVICES: sns,sqs
       AWS_DEFAULT_REGION: us-east-1
     ports:
-      - "4566:4566"
+      - "127.0.0.1:4566:4566"
     volumes:
       - ./infra/localstack/init-aws.sh:/etc/localstack/init/ready.d/init-aws.sh:ro
     healthcheck:
@@ -40,9 +40,10 @@ services:
     environment:
       ASPNETCORE_ENVIRONMENT: Development
       ENABLE_SWAGGER: "true"
+      AUTH_REQUIRED: "false"
       POSTGRES_CONNECTION_STRING: Host=postgres;Port=5432;Database=payment_saga;Username=postgres;Password=postgres
     ports:
-      - "8080:8080"
+      - "127.0.0.1:8080:8080"
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,10 +54,12 @@ services:
       dockerfile: src/OutboxRelay/Dockerfile
     container_name: payment-saga-outbox-relay
     environment:
+      APP_ENV: local
       POSTGRES_DSN: postgres://postgres:postgres@postgres:5432/payment_saga?sslmode=disable
       SNS_TOPIC_ARN: arn:aws:sns:us-east-1:000000000000:order-events
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_USE_STATIC_TEST_CREDS: "true"
       POLL_INTERVAL_MS: "500"
       BATCH_SIZE: "20"
     depends_on:
@@ -71,10 +74,13 @@ services:
       dockerfile: src/PaymentWorker/Dockerfile
     container_name: payment-saga-payment-worker
     environment:
+      APP_ENV: local
+      USE_SIMULATED_GATEWAY: "true"
       POSTGRES_DSN: postgres://postgres:postgres@postgres:5432/payment_saga?sslmode=disable
       SQS_QUEUE_URL: http://localstack:4566/000000000000/payment-processing-queue
       AWS_REGION: us-east-1
       AWS_ENDPOINT_URL: http://localstack:4566
+      AWS_USE_STATIC_TEST_CREDS: "true"
     depends_on:
       postgres:
         condition: service_healthy

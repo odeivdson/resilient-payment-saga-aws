@@ -28,14 +28,32 @@ variable "enable_multi_az" {
   default     = false
 }
 
+variable "deletion_protection" {
+  description = "Explicit RDS deletion protection toggle (defaults to true for prod, false otherwise)."
+  type        = bool
+  default     = null
+}
+
+variable "skip_final_snapshot" {
+  description = "Explicit RDS skip_final_snapshot toggle (defaults to false for prod, true otherwise)."
+  type        = bool
+  default     = null
+}
+
 variable "db_username" {
-  description = "Master username for RDS PostgreSQL."
+  description = "Master username for RDS PostgreSQL (password managed automatically via Secrets Manager)."
   type        = string
   default     = "saga_admin"
 }
 
-variable "db_password" {
-  description = "Master password for RDS PostgreSQL (inject via TF_VAR_db_password or Secrets Manager)."
+variable "db_subnet_group_name" {
+  description = "Optional private DB subnet group name for RDS PostgreSQL."
   type        = string
-  sensitive   = true
+  default     = null
+}
+
+variable "vpc_security_group_ids" {
+  description = "Optional list of least-privilege VPC security group IDs for RDS PostgreSQL."
+  type        = list(string)
+  default     = null
 }

@@ -1,7 +1,39 @@
+data "aws_caller_identity" "current" {}
+
+data "aws_iam_policy_document" "sns_kms_policy" {
+  statement {
+    sid    = "AllowAccountRootAdmin"
+    effect = "Allow"
+    actions = [
+      "kms:*"
+    ]
+    principals {
+      type        = "AWS"
+      identifiers = ["arn:aws:iam::${data.aws_caller_identity.current.account_id}:root"]
+    }
+    resources = ["*"]
+  }
+
+  statement {
+    sid    = "AllowSNSUseOfKey"
+    effect = "Allow"
+    actions = [
+      "kms:GenerateDataKey*",
+      "kms:Decrypt"
+    ]
+    principals {
+      type        = "Service"
+      identifiers = ["sns.amazonaws.com"]
+    }
+    resources = ["*"]
+  }
+}
+
 resource "aws_kms_key" "sns" {
   description             = "Customer-managed KMS key for ${var.name_prefix} SNS topic encryption."
   deletion_window_in_days = 7
   enable_key_rotation     = true
+  policy                  = data.aws_iam_policy_document.sns_kms_policy.json
 }
 
 resource "aws_sns_topic" "order_events" {
@@ -60,6 +92,11 @@ resource "aws_sns_topic_subscription" "payment_queue" {
   raw_message_delivery = true
 }
 
+resource "aws_sns_topic" "dlq_alerts" {
+  name              = "${var.name_prefix}-dlq-alerts"
+  kms_master_key_id = aws_kms_key.sns.arn
+}
+
 resource "aws_cloudwatch_metric_alarm" "dlq_not_empty" {
   alarm_name          = "${var.name_prefix}-payment-dlq-messages-visible"
   comparison_operator = "GreaterThanThreshold"
@@ -70,6 +107,8 @@ resource "aws_cloudwatch_metric_alarm" "dlq_not_empty" {
   statistic           = "Sum"
   threshold           = 0
   alarm_description   = "Triggers when poison-pill messages arrive in the payment DLQ."
+  alarm_actions       = [aws_sns_topic.dlq_alerts.arn]
+  ok_actions          = [aws_sns_topic.dlq_alerts.arn]
 
   dimensions = {
     QueueName = aws_sqs_queue.payment_dlq.name

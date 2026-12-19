@@ -1,0 +1,11 @@
+# Copy to backend.tf and customize before running `terraform init` against AWS.
+# Keeps Terraform state encrypted at rest with DynamoDB/S3 locking.
+terraform {
+  backend "s3" {
+    bucket         = "REPLACE-WITH-YOUR-TFSTATE-BUCKET"
+    key            = "resilient-payment-saga-aws/terraform.tfstate"
+    region         = "us-east-1"
+    encrypt        = true
+    dynamodb_table = "REPLACE-WITH-YOUR-TFSTATE-LOCK-TABLE"
+  }
+}
