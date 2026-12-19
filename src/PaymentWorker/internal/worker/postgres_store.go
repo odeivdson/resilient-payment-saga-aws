@@ -14,8 +14,8 @@ func NewPostgresPaymentStore(pool *pgxpool.Pool) *PostgresPaymentStore {
 	return &PostgresPaymentStore{pool: pool}
 }
 
-// TryClaimMessage atomically inserts a PROCESSING marker in processed_messages.
-// If the row already exists, returns ClaimAlreadyFinalized for PAID/FAILED or ClaimInProgress otherwise.
+// TryClaimMessage atomically inserts a PROCESSING marker with a 60s lease in processed_messages.
+// Expired PROCESSING leases (e.g. after worker SIGKILL) are reclaimed safely.
 func (s *PostgresPaymentStore) TryClaimMessage(
 	ctx context.Context,
 	messageID string,
@@ -23,9 +23,14 @@ func (s *PostgresPaymentStore) TryClaimMessage(
 ) (ClaimOutcome, error) {
 	const sql = `
 		WITH ins AS (
-			INSERT INTO processed_messages (message_id, order_id, status, processed_at)
-			VALUES ($1, $2::uuid, 'PROCESSING', NOW())
-			ON CONFLICT (message_id) DO NOTHING
+			INSERT INTO processed_messages (message_id, order_id, status, locked_until, processed_at)
+			VALUES ($1, $2::uuid, 'PROCESSING', NOW() + INTERVAL '60 seconds', NOW())
+			ON CONFLICT (message_id) DO UPDATE
+				SET status       = 'PROCESSING',
+				    locked_until = NOW() + INTERVAL '60 seconds',
+				    processed_at = NOW()
+				WHERE processed_messages.status = 'PROCESSING'
+				  AND (processed_messages.locked_until IS NULL OR processed_messages.locked_until <= NOW())
 			RETURNING status
 		)
 		SELECT
@@ -60,7 +65,7 @@ func (s *PostgresPaymentStore) FinalizeOrder(
 	const sql = `
 		WITH upd_processed AS (
 			UPDATE processed_messages
-			SET status = $3, processed_at = NOW()
+			SET status = $3, locked_until = NULL, processed_at = NOW()
 			WHERE message_id = $1
 			  AND status IN ('PROCESSING', $3)
 			RETURNING message_id

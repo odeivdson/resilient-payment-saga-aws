@@ -6,9 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
+	"math/big"
 	"math/rand/v2"
 	"regexp"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,7 @@ var (
 const (
 	MaxReceiveBackoff  = 30 * time.Second
 	BaseReceiveBackoff = 500 * time.Millisecond
+	DefaultFinalizeCtx = 5 * time.Second
 )
 
 type QueueMessage struct {
@@ -233,9 +235,13 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 	}
 
 	if err := w.gateway.Charge(ctx, event); err != nil {
+		// Use a shutdown-safe context so SIGTERM mid-flight does not strand the claim or order state.
+		dbCtx, dbCancel := shutdownSafeContext(ctx, DefaultFinalizeCtx)
+		defer dbCancel()
+
 		if errors.Is(err, ErrPoisonPill) {
 			// Record FAILED order state idempotently while keeping the SQS message so it routes to DLQ.
-			if dbErr := w.store.FinalizeOrder(ctx, event.EventID, event.OrderID, "FAILED"); dbErr != nil {
+			if dbErr := w.store.FinalizeOrder(dbCtx, event.EventID, event.OrderID, "FAILED"); dbErr != nil {
 				w.logger.Error("failed to persist FAILED order state on poison pill",
 					"eventId", event.EventID,
 					"orderId", event.OrderID,
@@ -244,7 +250,7 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 			}
 		} else {
 			// Release PROCESSING claim on transient failure so SQS retries can re-claim it.
-			if relErr := w.store.ReleaseClaim(ctx, event.EventID); relErr != nil {
+			if relErr := w.store.ReleaseClaim(dbCtx, event.EventID); relErr != nil {
 				w.logger.Warn("failed to release processing claim after transient error",
 					"eventId", event.EventID,
 					"error", relErr,
@@ -254,12 +260,18 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 		return fmt.Errorf("charge order=%s correlationId=%s: %w", event.OrderID, event.CorrelationID, err)
 	}
 
-	if err := w.store.FinalizeOrder(ctx, event.EventID, event.OrderID, "PAID"); err != nil {
-		return fmt.Errorf("persist payment state order=%s: %w", event.OrderID, err)
+	finCtx, finCancel := shutdownSafeContext(ctx, DefaultFinalizeCtx)
+	finErr := w.store.FinalizeOrder(finCtx, event.EventID, event.OrderID, "PAID")
+	finCancel()
+	if finErr != nil {
+		return fmt.Errorf("persist payment state order=%s: %w", event.OrderID, finErr)
 	}
 
-	if err := w.queue.DeleteMessage(ctx, msg.ReceiptHandle); err != nil {
-		return fmt.Errorf("delete sqs message=%s: %w", msg.MessageID, err)
+	delCtx, delCancel := shutdownSafeContext(ctx, DefaultFinalizeCtx)
+	delErr := w.queue.DeleteMessage(delCtx, msg.ReceiptHandle)
+	delCancel()
+	if delErr != nil {
+		return fmt.Errorf("delete sqs message=%s: %w", msg.MessageID, delErr)
 	}
 
 	w.logger.Info("payment processed and order marked PAID",
@@ -272,6 +284,13 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 	)
 
 	return nil
+}
+
+func shutdownSafeContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
+	if parent.Err() != nil {
+		return context.WithTimeout(context.Background(), timeout)
+	}
+	return context.WithTimeout(parent, timeout)
 }
 
 func decodeOrderCreated(rawBody string) (OrderCreatedEvent, error) {
@@ -315,16 +334,16 @@ func normalizeAndValidate(event OrderCreatedEvent) (OrderCreatedEvent, error) {
 	if !uuidRegex.MatchString(event.OrderID) {
 		return OrderCreatedEvent{}, errors.New("invalid OrderCreated orderId: must be a valid UUID")
 	}
-	if event.CustomerID != "" && !uuidRegex.MatchString(event.CustomerID) {
+	if !uuidRegex.MatchString(event.CustomerID) {
 		return OrderCreatedEvent{}, errors.New("invalid OrderCreated customerId: must be a valid UUID")
 	}
-	if event.CorrelationID != "" && !uuidRegex.MatchString(event.CorrelationID) {
+	if !uuidRegex.MatchString(event.CorrelationID) {
 		return OrderCreatedEvent{}, errors.New("invalid OrderCreated correlationId: must be a valid UUID")
 	}
 
 	cents, err := parseDecimalToCents(event.Amount.String())
 	if err != nil || cents <= 0 {
-		return OrderCreatedEvent{}, errors.New("invalid OrderCreated amount: must be a positive decimal")
+		return OrderCreatedEvent{}, errors.New("invalid OrderCreated amount: must be a positive decimal with at most 2 non-zero decimal places")
 	}
 	event.AmountCents = cents
 
@@ -334,37 +353,30 @@ func normalizeAndValidate(event OrderCreatedEvent) (OrderCreatedEvent, error) {
 	return event, nil
 }
 
-// parseDecimalToCents converts a decimal JSON number string (e.g. "125.50") to exact integer cents.
+// parseDecimalToCents converts any JSON decimal string (including trailing zeros like "125.500"
+// and scientific notation like "1e2") into exact int64 minor units with overflow protection.
 func parseDecimalToCents(raw string) (int64, error) {
 	raw = strings.TrimSpace(raw)
-	if raw == "" || strings.HasPrefix(raw, "-") {
-		return 0, errors.New("negative or empty amount")
+	if raw == "" {
+		return 0, errors.New("empty amount")
 	}
-	parts := strings.Split(raw, ".")
-	if len(parts) > 2 {
-		return 0, errors.New("invalid decimal format")
+	r, ok := new(big.Rat).SetString(raw)
+	if !ok || r.Sign() <= 0 {
+		return 0, errors.New("invalid or non-positive decimal amount")
 	}
-	whole, err := strconv.ParseInt(parts[0], 10, 64)
-	if err != nil || whole < 0 {
-		return 0, errors.New("invalid whole amount")
+	scaled := new(big.Rat).Mul(r, big.NewRat(100, 1))
+	if !scaled.IsInt() {
+		return 0, errors.New("amount exceeds 2 decimal places")
 	}
-	var frac int64
-	if len(parts) == 2 {
-		fracStr := parts[1]
-		if len(fracStr) > 2 {
-			return 0, errors.New("amount exceeds 2 decimal places")
-		}
-		if len(fracStr) == 1 {
-			fracStr += "0"
-		}
-		if fracStr != "" {
-			frac, err = strconv.ParseInt(fracStr, 10, 64)
-			if err != nil || frac < 0 {
-				return 0, errors.New("invalid fractional amount")
-			}
-		}
+	num := scaled.Num()
+	if !num.IsInt64() {
+		return 0, errors.New("amount overflows int64 cents")
 	}
-	return whole*100 + frac, nil
+	cents := num.Int64()
+	if cents <= 0 || cents == math.MaxInt64 {
+		return 0, errors.New("amount out of supported range")
+	}
+	return cents, nil
 }
 
 func computeBackoff(base time.Duration, attempt int, maxWait time.Duration) time.Duration {

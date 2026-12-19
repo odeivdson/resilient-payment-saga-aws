@@ -126,7 +126,7 @@ func TestProcessMessage_DuplicateEventSkipsChargeAndDeletesMessage(t *testing.T)
 	gw := &spyGateway{inner: NewSimulatedGateway()}
 	w := NewWorker(queue, store, gw, discardLogger())
 
-	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":42.00,"currency":"USD"}`
+	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","correlationId":"` + testCorrID + `","orderId":"` + testOrderID + `","customerId":"` + testCustomerID + `","amount":42.00,"currency":"USD"}`
 	err := w.ProcessMessage(context.Background(), QueueMessage{
 		MessageID:     "sqs-dup",
 		ReceiptHandle: "rh-dup",
@@ -150,7 +150,7 @@ func TestProcessMessage_ConcurrentClaimInProgressSkipsChargeAndKeepsInQueue(t *t
 	gw := &spyGateway{inner: NewSimulatedGateway()}
 	w := NewWorker(queue, store, gw, discardLogger())
 
-	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":42.00,"currency":"USD"}`
+	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","correlationId":"` + testCorrID + `","orderId":"` + testOrderID + `","customerId":"` + testCustomerID + `","amount":42.00,"currency":"USD"}`
 	err := w.ProcessMessage(context.Background(), QueueMessage{
 		MessageID:     "sqs-inflight",
 		ReceiptHandle: "rh-inflight",
@@ -172,7 +172,7 @@ func TestProcessMessage_PoisonPillMarksFailedAndLeavesMessageInQueueForDLQ(t *te
 	store := newFakePaymentStore()
 	w := NewWorker(queue, store, NewSimulatedGateway(), discardLogger())
 
-	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":666.66,"currency":"USD"}`
+	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","correlationId":"` + testCorrID + `","orderId":"` + testOrderID + `","customerId":"` + testCustomerID + `","amount":666.66,"currency":"USD"}`
 	err := w.ProcessMessage(context.Background(), QueueMessage{
 		MessageID:     "sqs-poison",
 		ReceiptHandle: "rh-poison",
@@ -208,7 +208,7 @@ func TestProcessMessage_TransientFailureRetriesSucceedsAndCleansUpGatewayMap(t *
 	gw := NewSimulatedGateway()
 	w := NewWorker(queue, store, gw, discardLogger())
 
-	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":503.00,"currency":"USD"}`
+	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","correlationId":"` + testCorrID + `","orderId":"` + testOrderID + `","customerId":"` + testCustomerID + `","amount":503.00,"currency":"USD"}`
 	msg := QueueMessage{MessageID: "sqs-503", ReceiptHandle: "rh-503", Body: body}
 
 	firstErr := w.ProcessMessage(context.Background(), msg)
@@ -265,7 +265,7 @@ func TestProcessMessage_UnwrapsSNSEnvelope(t *testing.T) {
 	store := newFakePaymentStore()
 	w := NewWorker(queue, store, NewSimulatedGateway(), discardLogger())
 
-	inner := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","correlationId":"` + testCorrID + `","orderId":"` + testOrderID + `","amount":25.00,"currency":"USD"}`
+	inner := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","correlationId":"` + testCorrID + `","orderId":"` + testOrderID + `","customerId":"` + testCustomerID + `","amount":25.00,"currency":"USD"}`
 	envelopeBytes, _ := json.Marshal(map[string]string{"Message": inner})
 
 	err := w.ProcessMessage(context.Background(), QueueMessage{
@@ -281,18 +281,26 @@ func TestProcessMessage_UnwrapsSNSEnvelope(t *testing.T) {
 	}
 }
 
-func TestParseDecimalToCents_ExactArithmetic(t *testing.T) {
+func TestParseDecimalToCents_ExactArithmeticAndEdgeCases(t *testing.T) {
 	cases := map[string]int64{
-		"1":      100,
-		"10.5":   1050,
-		"125.50": 12550,
-		"666.66": 66666,
-		"0.01":   1,
+		"1":       100,
+		"10.5":    1050,
+		"125.50":  12550,
+		"125.500": 12550,
+		"1e2":     10000,
+		"666.66":  66666,
+		"0.01":    1,
 	}
 	for input, want := range cases {
 		got, err := parseDecimalToCents(input)
 		if err != nil || got != want {
 			t.Fatalf("parseDecimalToCents(%q) = (%d, %v), want (%d, nil)", input, got, err, want)
+		}
+	}
+
+	for _, bad := range []string{"", "0", "-1.00", "10.123", "99999999999999999999999"} {
+		if _, err := parseDecimalToCents(bad); err == nil {
+			t.Fatalf("expected error for %q, got nil", bad)
 		}
 	}
 }

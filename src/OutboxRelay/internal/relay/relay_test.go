@@ -76,7 +76,7 @@ func TestRunOnce_PublishesBatchAndPropagatesCorrelationID(t *testing.T) {
 				AggregateType: "Order",
 				AggregateID:   "order-1",
 				EventType:     "OrderCreated",
-				Payload:       []byte(`{"orderId":"order-1","correlationId":"corr-123"}`),
+				Payload:       []byte(`{"orderId":"order-1","correlationId":"11111111-1111-1111-1111-111111111111"}`),
 				CreatedAt:     time.Now().UTC(),
 			},
 			{
@@ -84,7 +84,7 @@ func TestRunOnce_PublishesBatchAndPropagatesCorrelationID(t *testing.T) {
 				AggregateType: "Order",
 				AggregateID:   "order-2",
 				EventType:     "OrderCreated",
-				Payload:       []byte(`{"orderId":"order-2","correlationId":"corr-456"}`),
+				Payload:       []byte(`{"orderId":"order-2","correlationId":"22222222-2222-2222-2222-222222222222"}`),
 				CreatedAt:     time.Now().UTC(),
 			},
 		},
@@ -99,7 +99,7 @@ func TestRunOnce_PublishesBatchAndPropagatesCorrelationID(t *testing.T) {
 	if count != 2 || len(store.markedIDs) != 2 {
 		t.Fatalf("expected 2 published & marked events, got count=%d marked=%v", count, store.markedIDs)
 	}
-	if pub.calls[0].correlationID != "corr-123" || pub.calls[1].correlationID != "corr-456" {
+	if pub.calls[0].correlationID != "11111111-1111-1111-1111-111111111111" || pub.calls[1].correlationID != "22222222-2222-2222-2222-222222222222" {
 		t.Fatalf("unexpected correlation IDs: %+v", pub.calls)
 	}
 }
@@ -117,9 +117,9 @@ func TestRunOnce_EmptyOutboxMarksNothing(t *testing.T) {
 func TestRunOnce_PartialPublishFailureMarksFailedAndContinuesBatch(t *testing.T) {
 	store := &fakeStore{
 		records: []OutboxRecord{
-			{ID: "outbox-1", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"c1"}`)},
-			{ID: "outbox-2", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"c2"}`)},
-			{ID: "outbox-3", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"c3"}`)},
+			{ID: "outbox-1", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"11111111-1111-1111-1111-111111111111"}`)},
+			{ID: "outbox-2", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"22222222-2222-2222-2222-222222222222"}`)},
+			{ID: "outbox-3", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"33333333-3333-3333-3333-333333333333"}`)},
 		},
 	}
 	pub := &fakePublisher{failOn: "outbox-2"}
@@ -141,7 +141,7 @@ func TestRunOnce_InvalidPayloadQuarantinesWithoutBlockingHealthyRecords(t *testi
 	store := &fakeStore{
 		records: []OutboxRecord{
 			{ID: "outbox-bad", EventType: "OrderCreated", Payload: []byte(`{bad json`)},
-			{ID: "outbox-ok", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"c-ok"}`)},
+			{ID: "outbox-ok", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"11111111-1111-1111-1111-111111111111"}`)},
 		},
 	}
 	pub := &fakePublisher{}
@@ -178,7 +178,7 @@ func (permanentErrPublisher) Publish(_ context.Context, _ OutboxRecord, _ string
 func TestRunOnce_PermanentPublishErrorQuarantinesImmediately(t *testing.T) {
 	store := &fakeStore{
 		records: []OutboxRecord{
-			{ID: "outbox-perm", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"c-perm"}`)},
+			{ID: "outbox-perm", EventType: "OrderCreated", Payload: []byte(`{"correlationId":"11111111-1111-1111-1111-111111111111"}`)},
 		},
 	}
 	r := NewRelay(store, permanentErrPublisher{}, discardLogger(), 10)

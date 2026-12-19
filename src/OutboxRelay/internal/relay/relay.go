@@ -7,16 +7,21 @@ import (
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
+	"regexp"
 	"strings"
 	"time"
 )
 
 const (
 	DefaultMaxAttempts    = 5
-	DefaultPublishTimeout = 10 * time.Second
-	DefaultLeaseDuration  = 30 * time.Second
+	DefaultPublishTimeout = 5 * time.Second
+	DefaultDBOpTimeout    = 5 * time.Second
+	// Keep lease comfortably above worst-case single-record publish + DB mark time.
+	DefaultLeaseDuration  = 2 * time.Minute
 	MaxErrorBackoff       = 30 * time.Second
 )
+
+var relayUUIDRegex = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 var (
 	ErrInvalidOutboxRecord = errors.New("invalid outbox record")
@@ -125,13 +130,13 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 
-	publishedIDs := make([]string, 0, len(records))
+	publishedCount := 0
 	var firstErr error
 
 	for _, rec := range records {
 		correlationID, valErr := validateAndExtractCorrelationID(rec)
 		if valErr != nil {
-			qCtx, qCancel := cleanupContext(ctx)
+			qCtx, qCancel := boundedContext(ctx, DefaultDBOpTimeout)
 			qErr := r.store.Quarantine(qCtx, rec.ID, valErr.Error())
 			qCancel()
 			if qErr != nil {
@@ -158,7 +163,7 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 
 		if pubErr != nil {
 			if isPermanentPublishError(pubErr) {
-				qCtx, qCancel := cleanupContext(ctx)
+				qCtx, qCancel := boundedContext(ctx, DefaultDBOpTimeout)
 				qErr := r.store.Quarantine(qCtx, rec.ID, pubErr.Error())
 				qCancel()
 				if qErr != nil {
@@ -174,7 +179,7 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 					)
 				}
 			} else {
-				mCtx, mCancel := cleanupContext(ctx)
+				mCtx, mCancel := boundedContext(ctx, DefaultDBOpTimeout)
 				mErr := r.store.MarkFailed(mCtx, rec.ID, pubErr.Error(), r.maxAttempts)
 				mCancel()
 				if mErr != nil {
@@ -190,7 +195,23 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 			continue
 		}
 
-		publishedIDs = append(publishedIDs, rec.ID)
+		// Mark published immediately per record to shrink the crash-duplicate window from batchSize to 1.
+		mCtx, mCancel := boundedContext(ctx, DefaultDBOpTimeout)
+		markErr := r.store.MarkPublished(mCtx, []string{rec.ID})
+		mCancel()
+		if markErr != nil {
+			r.logger.Error("failed to mark published outbox record; duplicate delivery possible",
+				"outboxId", rec.ID,
+				"errorCode", "outbox_mark_published_failed",
+				"error", markErr,
+			)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("%w: %v", ErrMarkPublishedFailed, markErr)
+			}
+			continue
+		}
+
+		publishedCount++
 		r.logger.Info("outbox event published",
 			"outboxId", rec.ID,
 			"aggregateId", rec.AggregateID,
@@ -199,28 +220,14 @@ func (r *Relay) RunOnce(ctx context.Context) (int, error) {
 		)
 	}
 
-	if len(publishedIDs) > 0 {
-		mCtx, mCancel := cleanupContext(ctx)
-		err := r.store.MarkPublished(mCtx, publishedIDs)
-		mCancel()
-		if err != nil {
-			r.logger.Error("failed to mark published outbox records; duplicate delivery possible",
-				"outboxIds", publishedIDs,
-				"errorCode", "outbox_mark_published_failed",
-				"error", err,
-			)
-			return len(publishedIDs), fmt.Errorf("%w: %v", ErrMarkPublishedFailed, err)
-		}
-	}
-
-	return len(publishedIDs), firstErr
+	return publishedCount, firstErr
 }
 
-func cleanupContext(parent context.Context) (context.Context, context.CancelFunc) {
+func boundedContext(parent context.Context, timeout time.Duration) (context.Context, context.CancelFunc) {
 	if parent.Err() != nil {
-		return context.WithTimeout(context.Background(), 5*time.Second)
+		return context.WithTimeout(context.Background(), timeout)
 	}
-	return parent, func() {}
+	return context.WithTimeout(parent, timeout)
 }
 
 func isPermanentPublishError(err error) bool {
@@ -263,6 +270,9 @@ func validateAndExtractCorrelationID(rec OutboxRecord) (string, error) {
 	}
 	if err := json.Unmarshal(rec.Payload, &envelope); err != nil {
 		return "", fmt.Errorf("malformed JSON payload: %w", err)
+	}
+	if envelope.CorrelationID != "" && !relayUUIDRegex.MatchString(envelope.CorrelationID) {
+		return "", errors.New("invalid correlationId: must be a valid UUID")
 	}
 	return envelope.CorrelationID, nil
 }
