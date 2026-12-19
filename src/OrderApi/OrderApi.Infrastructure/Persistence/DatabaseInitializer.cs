@@ -76,8 +76,12 @@ public sealed class DatabaseInitializer
             message_id   VARCHAR(128) PRIMARY KEY,
             order_id     UUID NOT NULL,
             status       VARCHAR(32) NOT NULL,
+            locked_until TIMESTAMPTZ NULL,
             processed_at TIMESTAMPTZ NOT NULL
         );
+
+        ALTER TABLE processed_messages
+            ADD COLUMN IF NOT EXISTS locked_until TIMESTAMPTZ NULL;
 
         CREATE INDEX IF NOT EXISTS idx_processed_order_id
             ON processed_messages (order_id);

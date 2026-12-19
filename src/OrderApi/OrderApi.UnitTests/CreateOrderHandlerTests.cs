@@ -73,6 +73,8 @@ public sealed class CreateOrderHandlerTests
     [Theory]
     [InlineData(0)]
     [InlineData(0.001)]
+    [InlineData(10.005)]
+    [InlineData(10.123)]
     [InlineData(-10.5)]
     [InlineData(1000000.01)]
     public async Task HandleAsync_ThrowsInvalidOrderAmountException_WhenAmountIsOutOfRange(decimal invalidAmount)

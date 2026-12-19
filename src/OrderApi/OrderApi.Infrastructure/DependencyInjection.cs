@@ -10,7 +10,14 @@ public static class DependencyInjection
 {
     public static IServiceCollection AddOrderInfrastructure(this IServiceCollection services, string connectionString)
     {
-        services.AddSingleton(_ => new NpgsqlDataSourceBuilder(connectionString).Build());
+        services.AddSingleton(_ =>
+        {
+            var dataSourceBuilder = new NpgsqlDataSourceBuilder(connectionString);
+            dataSourceBuilder.ConnectionStringBuilder.MaxPoolSize = 20;
+            dataSourceBuilder.ConnectionStringBuilder.Timeout = 5;
+            dataSourceBuilder.ConnectionStringBuilder.CommandTimeout = 10;
+            return dataSourceBuilder.Build();
+        });
         services.AddSingleton<DatabaseInitializer>();
         services.AddScoped<IOrderStore, PostgresOrderStore>();
         services.AddScoped<CreateOrderHandler>();

@@ -11,6 +11,17 @@ using OrderApi.Infrastructure.Persistence;
 
 var builder = WebApplication.CreateBuilder(args);
 
+builder.WebHost.ConfigureKestrel(options =>
+{
+    options.Limits.MaxRequestBodySize = 16 * 1024; // 16 KB cap for JSON order payloads
+});
+
+var allowedHostsEnv = Environment.GetEnvironmentVariable("ALLOWED_HOSTS");
+if (!string.IsNullOrWhiteSpace(allowedHostsEnv))
+{
+    builder.Configuration["AllowedHosts"] = allowedHostsEnv;
+}
+
 var configuredConnectionString =
     Environment.GetEnvironmentVariable("POSTGRES_CONNECTION_STRING")
     ?? builder.Configuration.GetConnectionString("Postgres");

@@ -25,7 +25,7 @@ public sealed class PostgresOrderStore : IOrderStore
                     response_body   = EXCLUDED.response_body,
                     created_at      = EXCLUDED.created_at,
                     expires_at      = EXCLUDED.expires_at
-                WHERE idempotency_keys.expires_at <= @created_at
+                WHERE idempotency_keys.expires_at <= NOW()
             RETURNING caller_id, key
         ),
         ins_order AS (

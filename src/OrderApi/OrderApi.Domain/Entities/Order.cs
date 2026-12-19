@@ -47,12 +47,17 @@ public sealed class Order
             throw new InvalidCustomerException();
         }
 
-        var roundedAmount = decimal.Round(amount, 2, MidpointRounding.ToEven);
-        if (roundedAmount <= 0)
+        if (amount <= 0)
         {
-            throw new InvalidOrderAmountException("Order amount must be at least 0.01 after rounding.");
+            throw new InvalidOrderAmountException("Order amount must be at least 0.01.");
         }
 
+        if (decimal.Round(amount, 2, MidpointRounding.ToEven) != amount)
+        {
+            throw new InvalidOrderAmountException("Order amount must have at most 2 decimal places.");
+        }
+
+        var roundedAmount = amount;
         if (roundedAmount > MaxOrderAmount)
         {
             throw new InvalidOrderAmountException(
