@@ -14,6 +14,15 @@ func NewPostgresPaymentStore(pool *pgxpool.Pool) *PostgresPaymentStore {
 	return &PostgresPaymentStore{pool: pool}
 }
 
+func (s *PostgresPaymentStore) IsMessageProcessed(ctx context.Context, messageID string) (bool, error) {
+	const sql = `SELECT EXISTS (SELECT 1 FROM processed_messages WHERE message_id = $1);`
+	var exists bool
+	if err := s.pool.QueryRow(ctx, sql, messageID).Scan(&exists); err != nil {
+		return false, err
+	}
+	return exists, nil
+}
+
 func (s *PostgresPaymentStore) CompleteOrderIdempotently(
 	ctx context.Context,
 	messageID string,

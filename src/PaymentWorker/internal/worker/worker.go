@@ -6,12 +6,25 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math/rand/v2"
+	"regexp"
+	"strconv"
+	"strings"
 	"sync"
+	"time"
 )
 
 var (
 	ErrPoisonPill       = errors.New("permanent payment rejection (poison pill)")
 	ErrTransientGateway = errors.New("transient payment gateway timeout")
+
+	uuidRegex     = regexp.MustCompile(`(?i)^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+	currencyRegex = regexp.MustCompile(`^[A-Z]{3}$`)
+)
+
+const (
+	MaxReceiveBackoff  = 30 * time.Second
+	BaseReceiveBackoff = 500 * time.Millisecond
 )
 
 type QueueMessage struct {
@@ -21,21 +34,24 @@ type QueueMessage struct {
 }
 
 type OrderCreatedEvent struct {
-	EventID       string  `json:"eventId"`
-	EventType     string  `json:"eventType"`
-	CorrelationID string  `json:"correlationId"`
-	OrderID       string  `json:"orderId"`
-	CustomerID    string  `json:"customerId"`
-	Amount        float64 `json:"amount"`
-	Currency      string  `json:"currency"`
+	EventID       string      `json:"eventId"`
+	EventType     string      `json:"eventType"`
+	CorrelationID string      `json:"correlationId"`
+	OrderID       string      `json:"orderId"`
+	CustomerID    string      `json:"customerId"`
+	Amount        json.Number `json:"amount"`
+	AmountCents   int64       `json:"-"`
+	Currency      string      `json:"currency"`
 }
 
 type QueueClient interface {
 	ReceiveMessages(ctx context.Context) ([]QueueMessage, error)
 	DeleteMessage(ctx context.Context, receiptHandle string) error
+	ChangeMessageVisibility(ctx context.Context, receiptHandle string, timeoutSeconds int32) error
 }
 
 type PaymentStore interface {
+	IsMessageProcessed(ctx context.Context, messageID string) (bool, error)
 	CompleteOrderIdempotently(ctx context.Context, messageID string, orderID string, status string) (alreadyProcessed bool, err error)
 }
 
@@ -44,52 +60,69 @@ type PaymentGateway interface {
 }
 
 // SimulatedGateway provides deterministic local/demo behavior for happy paths,
-// transient failures (503.00), and poison pills (666.66).
+// transient failures (503.00 / 50300 cents), and poison pills (666.66 / 66666 cents).
 type SimulatedGateway struct {
-	mu       sync.Mutex
-	attempts map[string]int
+	mu          sync.Mutex
+	attempts    map[string]int
+	maxTracked  int
 }
 
 func NewSimulatedGateway() *SimulatedGateway {
-	return &SimulatedGateway{attempts: make(map[string]int)}
+	return &SimulatedGateway{
+		attempts:   make(map[string]int),
+		maxTracked: 10000,
+	}
 }
 
 func (g *SimulatedGateway) Charge(_ context.Context, event OrderCreatedEvent) error {
-	if event.Amount == 666.66 {
+	if event.AmountCents == 66666 {
 		return ErrPoisonPill
 	}
-	if event.Amount == 503.00 {
+	if event.AmountCents == 50300 {
 		g.mu.Lock()
+		defer g.mu.Unlock()
+		if len(g.attempts) >= g.maxTracked {
+			clear(g.attempts)
+		}
 		g.attempts[event.OrderID]++
-		attempt := g.attempts[event.OrderID]
-		g.mu.Unlock()
-		if attempt == 1 {
+		if g.attempts[event.OrderID] == 1 {
 			return ErrTransientGateway
 		}
+		delete(g.attempts, event.OrderID)
 	}
 	return nil
 }
 
 type Worker struct {
-	queue   QueueClient
-	store   PaymentStore
-	gateway PaymentGateway
-	logger  *slog.Logger
+	queue       QueueClient
+	store       PaymentStore
+	gateway     PaymentGateway
+	logger      *slog.Logger
+	concurrency int
 }
 
 func NewWorker(queue QueueClient, store PaymentStore, gateway PaymentGateway, logger *slog.Logger) *Worker {
+	return NewWorkerWithConcurrency(queue, store, gateway, logger, 4)
+}
+
+func NewWorkerWithConcurrency(queue QueueClient, store PaymentStore, gateway PaymentGateway, logger *slog.Logger, concurrency int) *Worker {
 	if logger == nil {
 		logger = slog.Default()
 	}
+	if concurrency <= 0 {
+		concurrency = 1
+	}
 	return &Worker{
-		queue:   queue,
-		store:   store,
-		gateway: gateway,
-		logger:  logger,
+		queue:       queue,
+		store:       store,
+		gateway:     gateway,
+		logger:      logger,
+		concurrency: concurrency,
 	}
 }
 
 func (w *Worker) RunLoop(ctx context.Context) {
+	consecutiveErrors := 0
 	for {
 		if ctx.Err() != nil {
 			w.logger.Info("payment worker shutting down")
@@ -98,20 +131,62 @@ func (w *Worker) RunLoop(ctx context.Context) {
 
 		messages, err := w.queue.ReceiveMessages(ctx)
 		if err != nil {
-			if ctx.Err() == nil {
-				w.logger.Error("failed to receive SQS messages", "error", err)
+			if ctx.Err() != nil {
+				continue
+			}
+			consecutiveErrors++
+			wait := computeBackoff(BaseReceiveBackoff, consecutiveErrors, MaxReceiveBackoff)
+			w.logger.Error("failed to receive SQS messages",
+				"consecutiveErrors", consecutiveErrors,
+				"backoffMs", wait.Milliseconds(),
+				"error", err,
+			)
+			timer := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return
+			case <-timer.C:
 			}
 			continue
 		}
+		consecutiveErrors = 0
 
+		w.processBatch(ctx, messages)
+	}
+}
+
+func (w *Worker) processBatch(ctx context.Context, messages []QueueMessage) {
+	if len(messages) == 0 {
+		return
+	}
+	if w.concurrency <= 1 || len(messages) == 1 {
 		for _, msg := range messages {
-			if err := w.ProcessMessage(ctx, msg); err != nil {
-				w.logger.Warn("message processing failed; leaving in queue for retry/DLQ",
-					"messageId", msg.MessageID,
-					"error", err,
-				)
-			}
+			w.handleMessage(ctx, msg)
 		}
+		return
+	}
+
+	sem := make(chan struct{}, w.concurrency)
+	var wg sync.WaitGroup
+	for _, msg := range messages {
+		sem <- struct{}{}
+		wg.Add(1)
+		go func(m QueueMessage) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			w.handleMessage(ctx, m)
+		}(msg)
+	}
+	wg.Wait()
+}
+
+func (w *Worker) handleMessage(ctx context.Context, msg QueueMessage) {
+	if err := w.ProcessMessage(ctx, msg); err != nil {
+		w.logger.Warn("message processing failed; leaving in queue for retry/DLQ",
+			"messageId", msg.MessageID,
+			"error", err,
+		)
 	}
 }
 
@@ -122,16 +197,40 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 		return fmt.Errorf("decode payload: %w", err)
 	}
 
+	// Check idempotency BEFORE calling the external payment gateway to prevent double-charging
+	// when a previous attempt committed to PostgreSQL but failed to delete the SQS message.
+	alreadyDone, err := w.store.IsMessageProcessed(ctx, event.EventID)
+	if err != nil {
+		return fmt.Errorf("check idempotency eventId=%s: %w", event.EventID, err)
+	}
+	if alreadyDone {
+		if err := w.queue.DeleteMessage(ctx, msg.ReceiptHandle); err != nil {
+			return fmt.Errorf("delete duplicate sqs message=%s: %w", msg.MessageID, err)
+		}
+		w.logger.Info("duplicate message skipped idempotently before charge",
+			"messageId", msg.MessageID,
+			"eventId", event.EventID,
+			"orderId", event.OrderID,
+			"correlationId", event.CorrelationID,
+		)
+		return nil
+	}
+
 	if err := w.gateway.Charge(ctx, event); err != nil {
+		if errors.Is(err, ErrPoisonPill) {
+			// Record FAILED order state idempotently while keeping the SQS message so it routes to DLQ.
+			if _, dbErr := w.store.CompleteOrderIdempotently(ctx, event.EventID, event.OrderID, "FAILED"); dbErr != nil {
+				w.logger.Error("failed to persist FAILED order state on poison pill",
+					"eventId", event.EventID,
+					"orderId", event.OrderID,
+					"error", dbErr,
+				)
+			}
+		}
 		return fmt.Errorf("charge order=%s correlationId=%s: %w", event.OrderID, event.CorrelationID, err)
 	}
 
-	dedupKey := event.EventID
-	if dedupKey == "" {
-		dedupKey = msg.MessageID
-	}
-
-	alreadyProcessed, err := w.store.CompleteOrderIdempotently(ctx, dedupKey, event.OrderID, "PAID")
+	alreadyProcessed, err := w.store.CompleteOrderIdempotently(ctx, event.EventID, event.OrderID, "PAID")
 	if err != nil {
 		return fmt.Errorf("persist payment state order=%s: %w", event.OrderID, err)
 	}
@@ -153,7 +252,7 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 			"eventId", event.EventID,
 			"orderId", event.OrderID,
 			"correlationId", event.CorrelationID,
-			"amount", event.Amount,
+			"amountCents", event.AmountCents,
 			"currency", event.Currency,
 		)
 	}
@@ -162,12 +261,9 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 }
 
 func decodeOrderCreated(rawBody string) (OrderCreatedEvent, error) {
-	var direct OrderCreatedEvent
-	if err := json.Unmarshal([]byte(rawBody), &direct); err == nil && direct.OrderID != "" {
-		if err := validateOrderCreated(direct); err != nil {
-			return OrderCreatedEvent{}, err
-		}
-		return direct, nil
+	direct, directErr := unmarshalEvent(rawBody)
+	if directErr == nil && direct.OrderID != "" {
+		return normalizeAndValidate(direct)
 	}
 
 	// Support SNS envelope when RawMessageDelivery is disabled.
@@ -178,21 +274,96 @@ func decodeOrderCreated(rawBody string) (OrderCreatedEvent, error) {
 		return OrderCreatedEvent{}, errors.New("invalid OrderCreated event payload")
 	}
 
-	if err := json.Unmarshal([]byte(snsEnvelope.Message), &direct); err != nil || direct.OrderID == "" {
+	inner, err := unmarshalEvent(snsEnvelope.Message)
+	if err != nil || inner.OrderID == "" {
 		return OrderCreatedEvent{}, errors.New("invalid OrderCreated inner SNS message")
 	}
-	if err := validateOrderCreated(direct); err != nil {
-		return OrderCreatedEvent{}, err
-	}
-	return direct, nil
+	return normalizeAndValidate(inner)
 }
 
-func validateOrderCreated(event OrderCreatedEvent) error {
-	if event.Amount <= 0 {
-		return errors.New("invalid OrderCreated amount: must be positive")
+func unmarshalEvent(raw string) (OrderCreatedEvent, error) {
+	var event OrderCreatedEvent
+	dec := json.NewDecoder(strings.NewReader(raw))
+	dec.UseNumber()
+	if err := dec.Decode(&event); err != nil {
+		return OrderCreatedEvent{}, err
 	}
-	if len(event.Currency) != 3 {
-		return errors.New("invalid OrderCreated currency: must be 3-letter ISO code")
+	return event, nil
+}
+
+func normalizeAndValidate(event OrderCreatedEvent) (OrderCreatedEvent, error) {
+	if event.EventType != "OrderCreated" {
+		return OrderCreatedEvent{}, errors.New("invalid OrderCreated eventType: must be 'OrderCreated'")
 	}
-	return nil
+	if !uuidRegex.MatchString(event.EventID) {
+		return OrderCreatedEvent{}, errors.New("invalid OrderCreated eventId: must be a valid UUID")
+	}
+	if !uuidRegex.MatchString(event.OrderID) {
+		return OrderCreatedEvent{}, errors.New("invalid OrderCreated orderId: must be a valid UUID")
+	}
+	if event.CustomerID != "" && !uuidRegex.MatchString(event.CustomerID) {
+		return OrderCreatedEvent{}, errors.New("invalid OrderCreated customerId: must be a valid UUID")
+	}
+	if event.CorrelationID != "" && !uuidRegex.MatchString(event.CorrelationID) {
+		return OrderCreatedEvent{}, errors.New("invalid OrderCreated correlationId: must be a valid UUID")
+	}
+
+	cents, err := parseDecimalToCents(event.Amount.String())
+	if err != nil || cents <= 0 {
+		return OrderCreatedEvent{}, errors.New("invalid OrderCreated amount: must be a positive decimal")
+	}
+	event.AmountCents = cents
+
+	if !currencyRegex.MatchString(event.Currency) {
+		return OrderCreatedEvent{}, errors.New("invalid OrderCreated currency: must be 3 uppercase ASCII letters")
+	}
+	return event, nil
+}
+
+// parseDecimalToCents converts a decimal JSON number string (e.g. "125.50") to exact integer cents.
+func parseDecimalToCents(raw string) (int64, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || strings.HasPrefix(raw, "-") {
+		return 0, errors.New("negative or empty amount")
+	}
+	parts := strings.Split(raw, ".")
+	if len(parts) > 2 {
+		return 0, errors.New("invalid decimal format")
+	}
+	whole, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || whole < 0 {
+		return 0, errors.New("invalid whole amount")
+	}
+	var frac int64
+	if len(parts) == 2 {
+		fracStr := parts[1]
+		if len(fracStr) > 2 {
+			return 0, errors.New("amount exceeds 2 decimal places")
+		}
+		if len(fracStr) == 1 {
+			fracStr += "0"
+		}
+		if fracStr != "" {
+			frac, err = strconv.ParseInt(fracStr, 10, 64)
+			if err != nil || frac < 0 {
+				return 0, errors.New("invalid fractional amount")
+			}
+		}
+	}
+	return whole*100 + frac, nil
+}
+
+func computeBackoff(base time.Duration, attempt int, maxWait time.Duration) time.Duration {
+	wait := base
+	for i := 1; i < attempt && wait < maxWait; i++ {
+		wait *= 2
+	}
+	if wait > maxWait {
+		wait = maxWait
+	}
+	jitterRange := wait / 4
+	if jitterRange <= 0 {
+		return wait
+	}
+	return wait + time.Duration(rand.Int64N(int64(jitterRange)))
 }

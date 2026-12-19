@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"syscall"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -18,14 +20,34 @@ import (
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	dsn := envOrDefault("POSTGRES_DSN", "postgres://postgres:postgres@localhost:5432/payment_saga?sslmode=disable")
+	appEnv := strings.ToLower(envOrDefault("APP_ENV", "production"))
+	dsn := os.Getenv("POSTGRES_DSN")
+	if dsn == "" {
+		if appEnv == "local" || appEnv == "development" {
+			dsn = "postgres://postgres:postgres@localhost:5432/payment_saga?sslmode=disable"
+		} else {
+			logger.Error("POSTGRES_DSN environment variable is required outside local/development")
+			os.Exit(1)
+		}
+	}
+
 	queueURL := os.Getenv("SQS_QUEUE_URL")
 	if queueURL == "" {
 		logger.Error("SQS_QUEUE_URL environment variable is required")
 		os.Exit(1)
 	}
+
+	useSimulatedGateway := strings.EqualFold(os.Getenv("USE_SIMULATED_GATEWAY"), "true") ||
+		appEnv == "local" || appEnv == "development"
+	if !useSimulatedGateway {
+		logger.Error("No real payment gateway configured; set USE_SIMULATED_GATEWAY=true only for local/demo environments")
+		os.Exit(1)
+	}
+
 	region := envOrDefault("AWS_REGION", "us-east-1")
 	endpointURL := os.Getenv("AWS_ENDPOINT_URL")
+	useStaticTestCreds := strings.EqualFold(os.Getenv("AWS_USE_STATIC_TEST_CREDS"), "true")
+	concurrency := envIntOrDefault("WORKER_CONCURRENCY", 4)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -42,7 +64,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	awsCfg, err := loadAWSConfig(ctx, region, endpointURL)
+	awsCfg, err := loadAWSConfig(ctx, region, useStaticTestCreds)
 	if err != nil {
 		logger.Error("failed to load AWS config", "error", err)
 		os.Exit(1)
@@ -54,19 +76,20 @@ func main() {
 		}
 	})
 
-	w := worker.NewWorker(
+	w := worker.NewWorkerWithConcurrency(
 		worker.NewSQSQueueClient(sqsClient, queueURL),
 		worker.NewPostgresPaymentStore(pool),
 		worker.NewSimulatedGateway(),
 		logger,
+		concurrency,
 	)
 
-	logger.Info("payment worker started", "queueUrl", queueURL)
+	logger.Info("payment worker started", "queueUrl", queueURL, "concurrency", concurrency)
 	w.RunLoop(ctx)
 }
 
-func loadAWSConfig(ctx context.Context, region, endpointURL string) (aws.Config, error) {
-	if endpointURL != "" {
+func loadAWSConfig(ctx context.Context, region string, useStaticTestCreds bool) (aws.Config, error) {
+	if useStaticTestCreds {
 		return config.LoadDefaultConfig(ctx,
 			config.WithRegion(region),
 			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", "")),
@@ -78,6 +101,15 @@ func loadAWSConfig(ctx context.Context, region, endpointURL string) (aws.Config,
 func envOrDefault(key, fallback string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envIntOrDefault(key string, fallback int) int {
+	if v := os.Getenv(key); v != "" {
+		if parsed, err := strconv.Atoi(v); err == nil && parsed > 0 {
+			return parsed
+		}
 	}
 	return fallback
 }

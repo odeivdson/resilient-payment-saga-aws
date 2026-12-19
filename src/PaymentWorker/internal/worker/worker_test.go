@@ -9,6 +9,13 @@ import (
 	"testing"
 )
 
+const (
+	testEventID    = "11111111-1111-1111-1111-111111111111"
+	testCorrID     = "22222222-2222-2222-2222-222222222222"
+	testOrderID    = "33333333-3333-3333-3333-333333333333"
+	testCustomerID = "44444444-4444-4444-4444-444444444444"
+)
+
 type fakeQueue struct {
 	deletedHandles []string
 	deleteErr      error
@@ -26,6 +33,10 @@ func (q *fakeQueue) DeleteMessage(_ context.Context, receiptHandle string) error
 	return nil
 }
 
+func (q *fakeQueue) ChangeMessageVisibility(_ context.Context, _ string, _ int32) error {
+	return nil
+}
+
 type fakePaymentStore struct {
 	processed map[string]string
 	err       error
@@ -33,6 +44,14 @@ type fakePaymentStore struct {
 
 func newFakePaymentStore() *fakePaymentStore {
 	return &fakePaymentStore{processed: make(map[string]string)}
+}
+
+func (s *fakePaymentStore) IsMessageProcessed(_ context.Context, messageID string) (bool, error) {
+	if s.err != nil {
+		return false, s.err
+	}
+	_, exists := s.processed[messageID]
+	return exists, nil
 }
 
 func (s *fakePaymentStore) CompleteOrderIdempotently(_ context.Context, messageID, orderID, status string) (bool, error) {
@@ -46,6 +65,16 @@ func (s *fakePaymentStore) CompleteOrderIdempotently(_ context.Context, messageI
 	return false, nil
 }
 
+type spyGateway struct {
+	calls int
+	inner PaymentGateway
+}
+
+func (g *spyGateway) Charge(ctx context.Context, event OrderCreatedEvent) error {
+	g.calls++
+	return g.inner.Charge(ctx, event)
+}
+
 func discardLogger() *slog.Logger {
 	return slog.New(slog.NewTextHandler(io.Discard, nil))
 }
@@ -53,10 +82,10 @@ func discardLogger() *slog.Logger {
 func TestProcessMessage_HappyPathMarksPaidAndDeletesMessage(t *testing.T) {
 	queue := &fakeQueue{}
 	store := newFakePaymentStore()
-	gw := NewSimulatedGateway()
+	gw := &spyGateway{inner: NewSimulatedGateway()}
 	w := NewWorker(queue, store, gw, discardLogger())
 
-	body := `{"eventId":"evt-1","eventType":"OrderCreated","correlationId":"corr-1","orderId":"ord-1","customerId":"cust-1","amount":100.50,"currency":"CAD"}`
+	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","correlationId":"` + testCorrID + `","orderId":"` + testOrderID + `","customerId":"` + testCustomerID + `","amount":100.50,"currency":"CAD"}`
 	err := w.ProcessMessage(context.Background(), QueueMessage{
 		MessageID:     "sqs-1",
 		ReceiptHandle: "rh-1",
@@ -65,21 +94,25 @@ func TestProcessMessage_HappyPathMarksPaidAndDeletesMessage(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected no error, got %v", err)
 	}
-	if store.processed["evt-1"] != "ord-1:PAID" {
-		t.Fatalf("expected ord-1:PAID, got %q", store.processed["evt-1"])
+	if gw.calls != 1 {
+		t.Fatalf("expected 1 gateway charge call, got %d", gw.calls)
+	}
+	if store.processed[testEventID] != testOrderID+":PAID" {
+		t.Fatalf("expected PAID, got %q", store.processed[testEventID])
 	}
 	if len(queue.deletedHandles) != 1 || queue.deletedHandles[0] != "rh-1" {
 		t.Fatalf("expected message rh-1 to be deleted, got %v", queue.deletedHandles)
 	}
 }
 
-func TestProcessMessage_DuplicateEventIsIdempotentAndDeleted(t *testing.T) {
+func TestProcessMessage_DuplicateEventSkipsChargeAndDeletesMessage(t *testing.T) {
 	queue := &fakeQueue{}
 	store := newFakePaymentStore()
-	store.processed["evt-dup"] = "ord-dup:PAID"
-	w := NewWorker(queue, store, NewSimulatedGateway(), discardLogger())
+	store.processed[testEventID] = testOrderID + ":PAID"
+	gw := &spyGateway{inner: NewSimulatedGateway()}
+	w := NewWorker(queue, store, gw, discardLogger())
 
-	body := `{"eventId":"evt-dup","eventType":"OrderCreated","orderId":"ord-dup","amount":42.00,"currency":"USD"}`
+	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":42.00,"currency":"USD"}`
 	err := w.ProcessMessage(context.Background(), QueueMessage{
 		MessageID:     "sqs-dup",
 		ReceiptHandle: "rh-dup",
@@ -88,17 +121,20 @@ func TestProcessMessage_DuplicateEventIsIdempotentAndDeleted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected no error on duplicate, got %v", err)
 	}
+	if gw.calls != 0 {
+		t.Fatalf("expected 0 gateway charge calls on duplicate to prevent double-charge, got %d", gw.calls)
+	}
 	if len(queue.deletedHandles) != 1 || queue.deletedHandles[0] != "rh-dup" {
 		t.Fatalf("expected duplicate message to be deleted from SQS, got %v", queue.deletedHandles)
 	}
 }
 
-func TestProcessMessage_PoisonPillLeavesMessageInQueueForDLQ(t *testing.T) {
+func TestProcessMessage_PoisonPillMarksFailedAndLeavesMessageInQueueForDLQ(t *testing.T) {
 	queue := &fakeQueue{}
 	store := newFakePaymentStore()
 	w := NewWorker(queue, store, NewSimulatedGateway(), discardLogger())
 
-	body := `{"eventId":"evt-poison","eventType":"OrderCreated","orderId":"ord-poison","amount":666.66,"currency":"USD"}`
+	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":666.66,"currency":"USD"}`
 	err := w.ProcessMessage(context.Background(), QueueMessage{
 		MessageID:     "sqs-poison",
 		ReceiptHandle: "rh-poison",
@@ -110,17 +146,18 @@ func TestProcessMessage_PoisonPillLeavesMessageInQueueForDLQ(t *testing.T) {
 	if len(queue.deletedHandles) != 0 {
 		t.Fatalf("poison pill must NOT be deleted so SQS can route to DLQ")
 	}
-	if len(store.processed) != 0 {
-		t.Fatalf("poison pill must NOT be persisted as processed")
+	if store.processed[testEventID] != testOrderID+":FAILED" {
+		t.Fatalf("expected order recorded as FAILED on poison pill, got %q", store.processed[testEventID])
 	}
 }
 
-func TestProcessMessage_TransientFailureRetriesAndSucceedsOnSecondAttempt(t *testing.T) {
+func TestProcessMessage_TransientFailureRetriesSucceedsAndCleansUpGatewayMap(t *testing.T) {
 	queue := &fakeQueue{}
 	store := newFakePaymentStore()
-	w := NewWorker(queue, store, NewSimulatedGateway(), discardLogger())
+	gw := NewSimulatedGateway()
+	w := NewWorker(queue, store, gw, discardLogger())
 
-	body := `{"eventId":"evt-503","eventType":"OrderCreated","orderId":"ord-503","amount":503.00,"currency":"USD"}`
+	body := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":503.00,"currency":"USD"}`
 	msg := QueueMessage{MessageID: "sqs-503", ReceiptHandle: "rh-503", Body: body}
 
 	firstErr := w.ProcessMessage(context.Background(), msg)
@@ -138,23 +175,37 @@ func TestProcessMessage_TransientFailureRetriesAndSucceedsOnSecondAttempt(t *tes
 	if len(queue.deletedHandles) != 1 {
 		t.Fatalf("expected message deleted on successful retry")
 	}
+	if len(gw.attempts) != 0 {
+		t.Fatalf("expected attempts map cleaned up after retry completion, got %d entries", len(gw.attempts))
+	}
 }
 
-func TestProcessMessage_MalformedPayloadLeavesMessageInQueue(t *testing.T) {
-	queue := &fakeQueue{}
-	store := newFakePaymentStore()
-	w := NewWorker(queue, store, NewSimulatedGateway(), discardLogger())
-
-	err := w.ProcessMessage(context.Background(), QueueMessage{
-		MessageID:     "sqs-bad",
-		ReceiptHandle: "rh-bad",
-		Body:          `{not valid json`,
-	})
-	if err == nil {
-		t.Fatalf("expected error on malformed JSON")
+func TestProcessMessage_InvalidContractPayloadsLeaveMessageInQueue(t *testing.T) {
+	invalidBodies := []string{
+		`{not valid json`,
+		`{"eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":10.00,"currency":"USD"}`,                                      // missing eventId
+		`{"eventId":"` + testEventID + `","eventType":"OtherEvent","orderId":"` + testOrderID + `","amount":10.00,"currency":"USD"}`,      // wrong eventType
+		`{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"not-a-uuid","amount":10.00,"currency":"USD"}`,             // invalid orderId UUID
+		`{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":10.00,"currency":"usd"}`,    // lowercase currency
+		`{"eventId":"` + testEventID + `","eventType":"OrderCreated","orderId":"` + testOrderID + `","amount":10.123,"currency":"USD"}`,   // >2 decimals
 	}
-	if len(queue.deletedHandles) != 0 {
-		t.Fatalf("malformed message must NOT be deleted")
+
+	for _, body := range invalidBodies {
+		queue := &fakeQueue{}
+		store := newFakePaymentStore()
+		w := NewWorker(queue, store, NewSimulatedGateway(), discardLogger())
+
+		err := w.ProcessMessage(context.Background(), QueueMessage{
+			MessageID:     "sqs-bad",
+			ReceiptHandle: "rh-bad",
+			Body:          body,
+		})
+		if err == nil {
+			t.Fatalf("expected error for invalid body: %s", body)
+		}
+		if len(queue.deletedHandles) != 0 {
+			t.Fatalf("invalid message must NOT be deleted: %s", body)
+		}
 	}
 }
 
@@ -163,7 +214,7 @@ func TestProcessMessage_UnwrapsSNSEnvelope(t *testing.T) {
 	store := newFakePaymentStore()
 	w := NewWorker(queue, store, NewSimulatedGateway(), discardLogger())
 
-	inner := `{"eventId":"evt-sns","eventType":"OrderCreated","correlationId":"corr-sns","orderId":"ord-sns","amount":25.00,"currency":"USD"}`
+	inner := `{"eventId":"` + testEventID + `","eventType":"OrderCreated","correlationId":"` + testCorrID + `","orderId":"` + testOrderID + `","amount":25.00,"currency":"USD"}`
 	envelopeBytes, _ := json.Marshal(map[string]string{"Message": inner})
 
 	err := w.ProcessMessage(context.Background(), QueueMessage{
@@ -174,7 +225,23 @@ func TestProcessMessage_UnwrapsSNSEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatalf("expected SNS envelope to unwrap cleanly, got %v", err)
 	}
-	if store.processed["evt-sns"] != "ord-sns:PAID" {
-		t.Fatalf("expected ord-sns:PAID, got %q", store.processed["evt-sns"])
+	if store.processed[testEventID] != testOrderID+":PAID" {
+		t.Fatalf("expected PAID, got %q", store.processed[testEventID])
+	}
+}
+
+func TestParseDecimalToCents_ExactArithmetic(t *testing.T) {
+	cases := map[string]int64{
+		"1":      100,
+		"10.5":   1050,
+		"125.50": 12550,
+		"666.66": 66666,
+		"0.01":   1,
+	}
+	for input, want := range cases {
+		got, err := parseDecimalToCents(input)
+		if err != nil || got != want {
+			t.Fatalf("parseDecimalToCents(%q) = (%d, %v), want (%d, nil)", input, got, err, want)
+		}
 	}
 }

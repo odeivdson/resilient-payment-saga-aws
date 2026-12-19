@@ -47,3 +47,12 @@ func (c *SQSQueueClient) DeleteMessage(ctx context.Context, receiptHandle string
 	})
 	return err
 }
+
+func (c *SQSQueueClient) ChangeMessageVisibility(ctx context.Context, receiptHandle string, timeoutSeconds int32) error {
+	_, err := c.client.ChangeMessageVisibility(ctx, &sqs.ChangeMessageVisibilityInput{
+		QueueUrl:          aws.String(c.queueURL),
+		ReceiptHandle:     aws.String(receiptHandle),
+		VisibilityTimeout: timeoutSeconds,
+	})
+	return err
+}
