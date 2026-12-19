@@ -41,8 +41,11 @@ func (s *PostgresPaymentStore) TryClaimMessage(
 	if claimed {
 		return ClaimAcquired, nil
 	}
-	if existingStatus == "PAID" || existingStatus == "FAILED" {
-		return ClaimAlreadyFinalized, nil
+	if existingStatus == "PAID" {
+		return ClaimAlreadyPaid, nil
+	}
+	if existingStatus == "FAILED" {
+		return ClaimAlreadyFailed, nil
 	}
 	return ClaimInProgress, nil
 }

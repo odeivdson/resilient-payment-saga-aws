@@ -54,7 +54,10 @@ func (s *fakePaymentStore) TryClaimMessage(_ context.Context, messageID, orderID
 		if val == orderID+":PROCESSING" {
 			return ClaimInProgress, nil
 		}
-		return ClaimAlreadyFinalized, nil
+		if val == orderID+":FAILED" {
+			return ClaimAlreadyFailed, nil
+		}
+		return ClaimAlreadyPaid, nil
 	}
 	s.processed[messageID] = orderID + ":PROCESSING"
 	return ClaimAcquired, nil
@@ -183,6 +186,19 @@ func TestProcessMessage_PoisonPillMarksFailedAndLeavesMessageInQueueForDLQ(t *te
 	}
 	if store.processed[testEventID] != testOrderID+":FAILED" {
 		t.Fatalf("expected order recorded as FAILED on poison pill, got %q", store.processed[testEventID])
+	}
+
+	// Simulate SQS redelivery of the same poison pill: must NOT be deleted so maxReceiveCount routes it to DLQ.
+	retryErr := w.ProcessMessage(context.Background(), QueueMessage{
+		MessageID:     "sqs-poison-retry",
+		ReceiptHandle: "rh-poison-retry",
+		Body:          body,
+	})
+	if !errors.Is(retryErr, ErrPoisonPill) {
+		t.Fatalf("expected ErrPoisonPill on redelivery of FAILED poison pill, got %v", retryErr)
+	}
+	if len(queue.deletedHandles) != 0 {
+		t.Fatalf("redelivered poison pill must NOT be deleted before DLQ redrive")
 	}
 }
 

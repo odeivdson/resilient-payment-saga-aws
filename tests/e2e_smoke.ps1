@@ -19,7 +19,7 @@ Write-Host "  OK: order-api is healthy and ready"
 Write-Host "[2/7] Verifying 400 on missing Idempotency-Key and 404 on unknown order..."
 $missingKeyStatus = 0
 try {
-    Invoke-WebRequest -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
+    Invoke-WebRequest -UseBasicParsing -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
         -Body (@{ customerId = [guid]::NewGuid().ToString(); amount = 10.00; currency = "USD" } | ConvertTo-Json) | Out-Null
 } catch {
     $missingKeyStatus = [int]$_.Exception.Response.StatusCode
@@ -28,7 +28,7 @@ if ($missingKeyStatus -ne 400) { throw "Expected 400 without Idempotency-Key, go
 
 $notFoundStatus = 0
 try {
-    Invoke-WebRequest -Uri "$ApiBaseUrl/api/v1/orders/$([guid]::NewGuid())" -Method Get | Out-Null
+    Invoke-WebRequest -UseBasicParsing -Uri "$ApiBaseUrl/api/v1/orders/$([guid]::NewGuid())" -Method Get | Out-Null
 } catch {
     $notFoundStatus = [int]$_.Exception.Response.StatusCode
 }
@@ -41,7 +41,7 @@ $corrId = [guid]::NewGuid().ToString()
 $body = @{ customerId = $customerId; amount = 125.50; currency = "CAD" } | ConvertTo-Json
 
 Write-Host "[3/7] Creating order (happy path -> Outbox -> SNS -> SQS -> PaymentWorker -> PAID)..."
-$resp = Invoke-WebRequest -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
+$resp = Invoke-WebRequest -UseBasicParsing -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
     -Headers @{ "Idempotency-Key" = $idempKey; "X-Correlation-Id" = $corrId } -Body $body
 if ([int]$resp.StatusCode -ne 202) { throw "Expected 202, got $($resp.StatusCode)" }
 if ($resp.Headers["X-Idempotency-Replayed"] -ne "false") { throw "Expected X-Idempotency-Replayed: false" }
@@ -59,7 +59,7 @@ if (-not $paid) { throw "Order $orderId did not transition to PAID within 30s" }
 Write-Host "  OK: Order $orderId transitioned to PAID"
 
 Write-Host "[4/7] Verifying idempotent replay..."
-$replay = Invoke-WebRequest -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
+$replay = Invoke-WebRequest -UseBasicParsing -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
     -Headers @{ "Idempotency-Key" = $idempKey; "X-Correlation-Id" = $corrId } -Body $body
 if ([int]$replay.StatusCode -ne 202) { throw "Expected 202 on replay, got $($replay.StatusCode)" }
 if ($replay.Headers["X-Idempotency-Replayed"] -ne "true") { throw "Expected X-Idempotency-Replayed: true" }
@@ -69,7 +69,7 @@ Write-Host "[5/7] Verifying idempotency conflict (422 ProblemDetails)..."
 $conflictStatus = 0
 $conflictBody = ""
 try {
-    Invoke-WebRequest -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
+    Invoke-WebRequest -UseBasicParsing -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
         -Headers @{ "Idempotency-Key" = $idempKey } `
         -Body (@{ customerId = $customerId; amount = 999.00; currency = "CAD" } | ConvertTo-Json) | Out-Null
 } catch {
@@ -83,7 +83,7 @@ Write-Host "  OK: Payload mismatch rejected with 422 ProblemDetails"
 
 Write-Host "[6/7] Triggering poison pill (amount=666.66) and verifying FAILED state + SQS DLQ routing..."
 $poisonKey = "e2e-poison-" + ([guid]::NewGuid().ToString().Substring(0, 12))
-$poisonResp = Invoke-WebRequest -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
+$poisonResp = Invoke-WebRequest -UseBasicParsing -Uri "$ApiBaseUrl/api/v1/orders" -Method Post -ContentType "application/json" `
     -Headers @{ "Idempotency-Key" = $poisonKey } `
     -Body (@{ customerId = $customerId; amount = 666.66; currency = "USD" } | ConvertTo-Json)
 if ([int]$poisonResp.StatusCode -ne 202) { throw "Expected 202 for poison order, got $($poisonResp.StatusCode)" }

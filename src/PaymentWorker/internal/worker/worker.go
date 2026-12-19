@@ -54,7 +54,8 @@ type ClaimOutcome int
 
 const (
 	ClaimAcquired ClaimOutcome = iota
-	ClaimAlreadyFinalized
+	ClaimAlreadyPaid
+	ClaimAlreadyFailed
 	ClaimInProgress
 )
 
@@ -213,7 +214,7 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 		return fmt.Errorf("claim idempotency eventId=%s: %w", event.EventID, err)
 	}
 	switch claim {
-	case ClaimAlreadyFinalized:
+	case ClaimAlreadyPaid:
 		if err := w.queue.DeleteMessage(ctx, msg.ReceiptHandle); err != nil {
 			return fmt.Errorf("delete duplicate sqs message=%s: %w", msg.MessageID, err)
 		}
@@ -224,6 +225,9 @@ func (w *Worker) ProcessMessage(ctx context.Context, msg QueueMessage) error {
 			"correlationId", event.CorrelationID,
 		)
 		return nil
+	case ClaimAlreadyFailed:
+		// Keep previously rejected poison-pill messages in SQS so redrive routes them to the DLQ.
+		return fmt.Errorf("order=%s already marked FAILED (poison pill): %w", event.OrderID, ErrPoisonPill)
 	case ClaimInProgress:
 		return fmt.Errorf("message eventId=%s already being processed concurrently", event.EventID)
 	}
