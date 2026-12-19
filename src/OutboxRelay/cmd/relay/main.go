@@ -3,9 +3,11 @@ package main
 import (
 	"context"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,7 +22,17 @@ import (
 func main() {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
-	dsn := envOrDefault("POSTGRES_DSN", "postgres://postgres:postgres@localhost:5432/payment_saga?sslmode=disable")
+	appEnv := strings.ToLower(envOrDefault("APP_ENV", "production"))
+	dsn := os.Getenv("POSTGRES_DSN")
+	if dsn == "" {
+		if appEnv == "local" || appEnv == "development" {
+			dsn = "postgres://postgres:postgres@localhost:5432/payment_saga?sslmode=disable"
+		} else {
+			logger.Error("POSTGRES_DSN environment variable is required outside local/development")
+			os.Exit(1)
+		}
+	}
+
 	topicARN := os.Getenv("SNS_TOPIC_ARN")
 	if topicARN == "" {
 		logger.Error("SNS_TOPIC_ARN environment variable is required")
@@ -28,8 +40,10 @@ func main() {
 	}
 	region := envOrDefault("AWS_REGION", "us-east-1")
 	endpointURL := os.Getenv("AWS_ENDPOINT_URL")
+	useStaticTestCreds := strings.EqualFold(os.Getenv("AWS_USE_STATIC_TEST_CREDS"), "true")
 	pollInterval := time.Duration(envIntOrDefault("POLL_INTERVAL_MS", 500)) * time.Millisecond
 	batchSize := envIntOrDefault("BATCH_SIZE", 20)
+	healthPort := envOrDefault("HEALTH_PORT", "8081")
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -46,7 +60,14 @@ func main() {
 		os.Exit(1)
 	}
 
-	awsCfg, err := loadAWSConfig(ctx, region, endpointURL)
+	healthSrv := startHealthServer(ctx, ":"+healthPort, pool, logger)
+	defer func() {
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancel()
+		_ = healthSrv.Shutdown(shutdownCtx)
+	}()
+
+	awsCfg, err := loadAWSConfig(ctx, region, useStaticTestCreds)
 	if err != nil {
 		logger.Error("failed to load AWS config", "error", err)
 		os.Exit(1)
@@ -65,12 +86,43 @@ func main() {
 		batchSize,
 	)
 
-	logger.Info("outbox relay started", "topicArn", topicARN, "pollIntervalMs", pollInterval.Milliseconds(), "batchSize", batchSize)
+	logger.Info("outbox relay started", "topicArn", topicARN, "pollIntervalMs", pollInterval.Milliseconds(), "batchSize", batchSize, "healthPort", healthPort)
 	r.RunLoop(ctx, pollInterval)
 }
 
-func loadAWSConfig(ctx context.Context, region, endpointURL string) (aws.Config, error) {
-	if endpointURL != "" {
+func startHealthServer(_ context.Context, addr string, pool *pgxpool.Pool, logger *slog.Logger) *http.Server {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"healthy","service":"outbox-relay"}`))
+	})
+	mux.HandleFunc("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		pingCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := pool.Ping(pingCtx); err != nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"unready","errorCode":"db_unavailable"}`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ready","service":"outbox-relay"}`))
+	})
+
+	srv := &http.Server{
+		Addr:              addr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			logger.Warn("health server stopped unexpectedly", "error", err)
+		}
+	}()
+	return srv
+}
+
+func loadAWSConfig(ctx context.Context, region string, useStaticTestCreds bool) (aws.Config, error) {
+	if useStaticTestCreds {
 		return config.LoadDefaultConfig(ctx,
 			config.WithRegion(region),
 			config.WithCredentialsProvider(credentials.NewStaticCredentialsProvider("test", "test", "")),
