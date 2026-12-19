@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -61,13 +62,16 @@ public sealed partial class CreateOrderHandler
                 CreatedAt: order.CreatedAt),
             ApplicationJsonContext.Default.OrderAcceptedResponse);
 
+        var callerId = string.IsNullOrWhiteSpace(command.CallerId) ? "anonymous" : command.CallerId.Trim();
+        var keyFingerprint = ComputeKeyFingerprint(trimmedKey);
         var idempotencyRecord = new IdempotencyRecord(
             key: trimmedKey,
             requestHash: requestHash,
             responseStatus: 202,
             responseBody: responseBody,
             createdAt: now,
-            expiresAt: now.Add(IdempotencyTtl));
+            expiresAt: now.Add(IdempotencyTtl),
+            callerId: callerId);
 
         var storeResult = await _store.CreateOrderWithOutboxAsync(
             order,
@@ -82,11 +86,11 @@ public sealed partial class CreateOrderHandler
                 return new CreateOrderResult(storeResult.StatusCode, storeResult.ResponseBody, IsReplay: false, IsConflict: false, correlationId);
 
             case StoreCreateOutcome.Replayed:
-                LogIdempotentReplay(_logger, trimmedKey, correlationId);
+                LogIdempotentReplay(_logger, keyFingerprint, correlationId);
                 return new CreateOrderResult(storeResult.StatusCode, storeResult.ResponseBody, IsReplay: true, IsConflict: false, correlationId);
 
             case StoreCreateOutcome.Conflict:
-                LogIdempotencyConflict(_logger, trimmedKey, correlationId);
+                LogIdempotencyConflict(_logger, keyFingerprint, correlationId);
                 return new CreateOrderResult(422, storeResult.ResponseBody, IsReplay: false, IsConflict: true, correlationId);
 
             default:
@@ -96,17 +100,25 @@ public sealed partial class CreateOrderHandler
 
     public static string ComputeRequestHash(Guid customerId, decimal amount, string currency)
     {
-        var canonical = $"{customerId:D}|{amount:F2}|{currency.Trim().ToUpperInvariant()}";
+        var canonical = string.Create(
+            CultureInfo.InvariantCulture,
+            $"{customerId:D}|{amount:F2}|{currency.Trim().ToUpperInvariant()}");
         var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(canonical));
         return Convert.ToHexStringLower(bytes);
+    }
+
+    public static string ComputeKeyFingerprint(string idempotencyKey)
+    {
+        var bytes = SHA256.HashData(Encoding.UTF8.GetBytes(idempotencyKey));
+        return Convert.ToHexStringLower(bytes)[..12];
     }
 
     [LoggerMessage(Level = LogLevel.Information, Message = "Order created with outbox event. OrderId={OrderId} CorrelationId={CorrelationId} Amount={Amount} Currency={Currency}")]
     private static partial void LogOrderCreated(ILogger logger, Guid orderId, Guid correlationId, decimal amount, string currency);
 
-    [LoggerMessage(Level = LogLevel.Information, Message = "Idempotent replay served. IdempotencyKey={IdempotencyKey} CorrelationId={CorrelationId}")]
-    private static partial void LogIdempotentReplay(ILogger logger, string idempotencyKey, Guid correlationId);
+    [LoggerMessage(Level = LogLevel.Information, Message = "Idempotent replay served. IdempotencyKeyHash={IdempotencyKeyHash} CorrelationId={CorrelationId}")]
+    private static partial void LogIdempotentReplay(ILogger logger, string idempotencyKeyHash, Guid correlationId);
 
-    [LoggerMessage(Level = LogLevel.Warning, Message = "Idempotency key conflict detected. IdempotencyKey={IdempotencyKey} CorrelationId={CorrelationId}")]
-    private static partial void LogIdempotencyConflict(ILogger logger, string idempotencyKey, Guid correlationId);
+    [LoggerMessage(Level = LogLevel.Warning, Message = "Idempotency key conflict detected. IdempotencyKeyHash={IdempotencyKeyHash} CorrelationId={CorrelationId}")]
+    private static partial void LogIdempotencyConflict(ILogger logger, string idempotencyKeyHash, Guid correlationId);
 }

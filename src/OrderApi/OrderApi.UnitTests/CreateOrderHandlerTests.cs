@@ -1,3 +1,4 @@
+using System.Globalization;
 using OrderApi.Application.Abstractions;
 using OrderApi.Application.Orders;
 using OrderApi.Domain.Entities;
@@ -113,9 +114,111 @@ public sealed class CreateOrderHandlerTests
         Assert.Empty(store.Orders);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
+    [InlineData("bad\nkey")]
+    public async Task HandleAsync_ThrowsInvalidIdempotencyKeyException_WhenKeyIsInvalid(string invalidKey)
+    {
+        var store = new InMemoryOrderStore();
+        var handler = new CreateOrderHandler(store);
+        var command = new CreateOrderCommand(invalidKey, Guid.NewGuid(), 10m, "USD");
+
+        var ex = await Assert.ThrowsAsync<InvalidIdempotencyKeyException>(() => handler.HandleAsync(command));
+        Assert.Equal("invalid_idempotency_key", ex.ErrorCode);
+        Assert.Empty(store.Orders);
+    }
+
+    [Fact]
+    public async Task HandleAsync_ThrowsInvalidIdempotencyKeyException_WhenKeyExceeds128Chars()
+    {
+        var store = new InMemoryOrderStore();
+        var handler = new CreateOrderHandler(store);
+        var command = new CreateOrderCommand(new string('a', 129), Guid.NewGuid(), 10m, "USD");
+
+        await Assert.ThrowsAsync<InvalidIdempotencyKeyException>(() => handler.HandleAsync(command));
+        Assert.Empty(store.Orders);
+    }
+
+    [Fact]
+    public void ComputeRequestHash_IsCultureInvariant()
+    {
+        var customerId = Guid.Parse("11111111-1111-1111-1111-111111111111");
+        var previous = CultureInfo.CurrentCulture;
+        try
+        {
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("en-US");
+            var usHash = CreateOrderHandler.ComputeRequestHash(customerId, 125.50m, "cad");
+
+            CultureInfo.CurrentCulture = CultureInfo.GetCultureInfo("pt-BR");
+            var brHash = CreateOrderHandler.ComputeRequestHash(customerId, 125.50m, "CAD");
+
+            Assert.Equal(usHash, brHash);
+        }
+        finally
+        {
+            CultureInfo.CurrentCulture = previous;
+        }
+    }
+
+    [Fact]
+    public async Task HandleAsync_ScopesIdempotencyByCallerId()
+    {
+        var store = new InMemoryOrderStore();
+        var handler = new CreateOrderHandler(store);
+        var customerId = Guid.NewGuid();
+
+        var first = await handler.HandleAsync(new CreateOrderCommand("shared-key", customerId, 20m, "USD", CallerId: "tenant-a"));
+        var second = await handler.HandleAsync(new CreateOrderCommand("shared-key", customerId, 99m, "USD", CallerId: "tenant-b"));
+
+        Assert.Equal(202, first.StatusCode);
+        Assert.False(first.IsReplay);
+        Assert.Equal(202, second.StatusCode);
+        Assert.False(second.IsReplay);
+        Assert.Equal(2, store.Orders.Count);
+    }
+
+    [Fact]
+    public async Task HandleAsync_ReplacesExpiredIdempotencyRecord()
+    {
+        var store = new InMemoryOrderStore();
+        var clock = new FixedTimeProvider(new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero));
+        var handler = new CreateOrderHandler(store, clock);
+        var customerId = Guid.NewGuid();
+
+        var first = await handler.HandleAsync(new CreateOrderCommand("exp-key", customerId, 10m, "USD"));
+        clock.Advance(TimeSpan.FromHours(25));
+        var second = await handler.HandleAsync(new CreateOrderCommand("exp-key", customerId, 20m, "USD"));
+
+        Assert.Equal(202, first.StatusCode);
+        Assert.Equal(202, second.StatusCode);
+        Assert.False(second.IsReplay);
+        Assert.False(second.IsConflict);
+        Assert.Equal(2, store.Orders.Count);
+    }
+
+    [Fact]
+    public void ComputeKeyFingerprint_DoesNotExposeRawKeyAndIsDeterministic()
+    {
+        const string rawKey = "super-sensitive-client-key-123";
+        var fp1 = CreateOrderHandler.ComputeKeyFingerprint(rawKey);
+        var fp2 = CreateOrderHandler.ComputeKeyFingerprint(rawKey);
+
+        Assert.Equal(fp1, fp2);
+        Assert.Equal(12, fp1.Length);
+        Assert.DoesNotContain(rawKey, fp1);
+    }
+
+    private sealed class FixedTimeProvider(DateTimeOffset initial) : TimeProvider
+    {
+        private DateTimeOffset _now = initial;
+        public override DateTimeOffset GetUtcNow() => _now;
+        public void Advance(TimeSpan delta) => _now = _now.Add(delta);
+    }
+
     private sealed class InMemoryOrderStore : IOrderStore
     {
-        private readonly Dictionary<string, IdempotencyRecord> _idempotency = new();
+        private readonly Dictionary<(string CallerId, string Key), IdempotencyRecord> _idempotency = new();
         public List<Order> Orders { get; } = [];
         public List<OutboxMessage> OutboxMessages { get; } = [];
 
@@ -125,14 +228,16 @@ public sealed class CreateOrderHandlerTests
             IdempotencyRecord idempotencyRecord,
             CancellationToken cancellationToken = default)
         {
-            if (_idempotency.TryGetValue(idempotencyRecord.Key, out var existing))
+            var compositeKey = (idempotencyRecord.CallerId, idempotencyRecord.Key);
+            if (_idempotency.TryGetValue(compositeKey, out var existing) &&
+                existing.ExpiresAt > idempotencyRecord.CreatedAt)
             {
                 if (!string.Equals(existing.RequestHash, idempotencyRecord.RequestHash, StringComparison.Ordinal))
                 {
                     return Task.FromResult(new StoreCreateResult(
                         StoreCreateOutcome.Conflict,
                         422,
-                        "{\"error\":\"idempotency_conflict\"}"));
+                        "Idempotency-Key was already used with a different request payload."));
                 }
 
                 return Task.FromResult(new StoreCreateResult(
@@ -141,7 +246,7 @@ public sealed class CreateOrderHandlerTests
                     existing.ResponseBody));
             }
 
-            _idempotency[idempotencyRecord.Key] = idempotencyRecord;
+            _idempotency[compositeKey] = idempotencyRecord;
             Orders.Add(order);
             OutboxMessages.Add(outboxMessage);
 

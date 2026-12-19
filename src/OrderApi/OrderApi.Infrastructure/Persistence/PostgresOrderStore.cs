@@ -12,15 +12,21 @@ namespace OrderApi.Infrastructure.Persistence;
 /// </summary>
 public sealed class PostgresOrderStore : IOrderStore
 {
-    private const string ConflictResponseJson =
-        """{"error":"idempotency_conflict","message":"Idempotency-Key was already used with a different request payload."}""";
+    private const string ConflictMessage =
+        "Idempotency-Key was already used with a different request payload.";
 
     private const string CreateOrderCteSql = """
         WITH ins_idemp AS (
-            INSERT INTO idempotency_keys (key, request_hash, response_status, response_body, created_at, expires_at)
-            VALUES (@key, @request_hash, @response_status, @response_body::jsonb, @created_at, @expires_at)
-            ON CONFLICT (key) DO NOTHING
-            RETURNING key
+            INSERT INTO idempotency_keys (caller_id, key, request_hash, response_status, response_body, created_at, expires_at)
+            VALUES (@caller_id, @key, @request_hash, @response_status, @response_body::jsonb, @created_at, @expires_at)
+            ON CONFLICT (caller_id, key) DO UPDATE
+                SET request_hash    = EXCLUDED.request_hash,
+                    response_status = EXCLUDED.response_status,
+                    response_body   = EXCLUDED.response_body,
+                    created_at      = EXCLUDED.created_at,
+                    expires_at      = EXCLUDED.expires_at
+                WHERE idempotency_keys.expires_at <= @created_at
+            RETURNING caller_id, key
         ),
         ins_order AS (
             INSERT INTO orders (id, customer_id, amount, currency, status, created_at, updated_at)
@@ -28,8 +34,8 @@ public sealed class PostgresOrderStore : IOrderStore
             WHERE EXISTS (SELECT 1 FROM ins_idemp)
         ),
         ins_outbox AS (
-            INSERT INTO outbox_messages (id, aggregate_type, aggregate_id, event_type, payload, created_at, published_at)
-            SELECT @outbox_id, @aggregate_type, @order_id, @event_type, @payload::jsonb, @created_at, NULL
+            INSERT INTO outbox_messages (id, aggregate_type, aggregate_id, event_type, payload, status, attempts, created_at, published_at)
+            SELECT @outbox_id, @aggregate_type, @order_id, @event_type, @payload::jsonb, 'PENDING', 0, @created_at, NULL
             WHERE EXISTS (SELECT 1 FROM ins_idemp)
         )
         SELECT
@@ -39,7 +45,8 @@ public sealed class PostgresOrderStore : IOrderStore
             existing.response_body::text
         FROM (SELECT 1) AS dummy
         LEFT JOIN idempotency_keys existing
-            ON existing.key = @key
+            ON existing.caller_id = @caller_id
+            AND existing.key = @key
             AND NOT EXISTS (SELECT 1 FROM ins_idemp);
         """;
 
@@ -57,6 +64,7 @@ public sealed class PostgresOrderStore : IOrderStore
         CancellationToken cancellationToken = default)
     {
         await using var cmd = _dataSource.CreateCommand(CreateOrderCteSql);
+        cmd.Parameters.AddWithValue("caller_id", idempotencyRecord.CallerId);
         cmd.Parameters.AddWithValue("key", idempotencyRecord.Key);
         cmd.Parameters.AddWithValue("request_hash", idempotencyRecord.RequestHash);
         cmd.Parameters.AddWithValue("response_status", idempotencyRecord.ResponseStatus);
@@ -102,7 +110,7 @@ public sealed class PostgresOrderStore : IOrderStore
 
         if (!string.Equals(existingHash, idempotencyRecord.RequestHash, StringComparison.Ordinal))
         {
-            return new StoreCreateResult(StoreCreateOutcome.Conflict, 422, ConflictResponseJson);
+            return new StoreCreateResult(StoreCreateOutcome.Conflict, 422, ConflictMessage);
         }
 
         return new StoreCreateResult(StoreCreateOutcome.Replayed, existingStatus, existingBody);

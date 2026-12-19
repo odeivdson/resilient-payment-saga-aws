@@ -1,3 +1,4 @@
+using System.Globalization;
 using OrderApi.Domain.Enums;
 using OrderApi.Domain.Exceptions;
 
@@ -51,7 +52,8 @@ public sealed class Order
 
         if (roundedAmount > MaxOrderAmount)
         {
-            throw new InvalidOrderAmountException($"Order amount must not exceed {MaxOrderAmount:F2}.");
+            throw new InvalidOrderAmountException(
+                string.Create(CultureInfo.InvariantCulture, $"Order amount must not exceed {MaxOrderAmount:F2}."));
         }
 
         if (string.IsNullOrWhiteSpace(currency))

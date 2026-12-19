@@ -5,4 +5,5 @@ public sealed record CreateOrderCommand(
     Guid CustomerId,
     decimal Amount,
     string Currency,
-    Guid? CorrelationId = null);
+    Guid? CorrelationId = null,
+    string CallerId = "anonymous");
